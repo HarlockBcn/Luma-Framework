@@ -358,6 +358,11 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    uint2 upscale_output_size = {0, 0};
    ComPtr<ID3D11Texture2D> taa_copy;        // copy of the TAA output (render resolution)
    ComPtr<ID3D11ShaderResourceView> taa_copy_srv;
+   // Copy of the scene right after the last draw that targets it after the TAA (lens flares / glow sprites), taken before the
+   // bloom compute chain, which also writes into (or reuses) the scene texture: "post_draws_copy - taa_copy" = the sprites only
+   ComPtr<ID3D11Texture2D> post_draws_copy;
+   ComPtr<ID3D11ShaderResourceView> post_draws_copy_srv;
+   uint32_t post_draws_count = 0; // this frame
    ComPtr<ID3D11Texture2D> composed;        // DLSS + sharpening + post-TAA draws (output resolution, linear HDR)
    ComPtr<ID3D11ShaderResourceView> composed_srv;
    ComPtr<ID3D11UnorderedAccessView> composed_uav;
@@ -387,6 +392,7 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       uint32_t tonemaps_upscaled = 0;
       uint32_t finals_upscaled = 0;
       uint32_t upscale_incomplete = 0;
+      uint32_t post_taa_draws = 0;
    };
    Stats frame_stats;      // being accumulated this frame
    Stats last_frame_stats; // shown
@@ -696,6 +702,20 @@ class StarWarsSquadrons final : public Game
             return DrawOrDispatchOverrideType::Replaced;
          }
          native_device_context->CopyResource(gd.taa_copy.get(), res_resolved.get());
+         // Same layout for the post-TAA draws snapshot
+         D3D11_TEXTURE2D_DESC post_desc = {};
+         if (gd.post_draws_copy)
+            gd.post_draws_copy->GetDesc(&post_desc);
+         if (!gd.post_draws_copy || post_desc.Width != resolved_desc.Width || post_desc.Height != resolved_desc.Height || post_desc.Format != resolved_desc.Format)
+         {
+            gd.post_draws_copy.reset();
+            gd.post_draws_copy_srv.reset();
+            D3D11_TEXTURE2D_DESC desc;
+            gd.taa_copy->GetDesc(&desc);
+            if (SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, gd.post_draws_copy.put())))
+               native_device->CreateShaderResourceView(gd.post_draws_copy.get(), nullptr, gd.post_draws_copy_srv.put());
+         }
+         gd.post_draws_count = 0;
       }
 
       // SR output (rgba16f): the scene size (DLAA) or the output size (upscaling)
@@ -937,7 +957,9 @@ class StarWarsSquadrons final : public Game
          context->CSSetShader(compose_cs, nullptr, 0);
          ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT] = {gd.composed_uav.get()};
          context->CSSetUnorderedAccessViews(0, device_data.uav_max_count, uavs, nullptr);
-         ID3D11ShaderResourceView* srvs[3] = {gd.sr_output_srv.get(), scene_srv.get(), gd.taa_copy_srv.get()};
+         // Without post-TAA draws this frame the TAA copy itself: the sprite delta is then 0
+         ID3D11ShaderResourceView* post_draws = (gd.post_draws_count > 0 && gd.post_draws_copy_srv) ? gd.post_draws_copy_srv.get() : gd.taa_copy_srv.get();
+         ID3D11ShaderResourceView* srvs[3] = {gd.sr_output_srv.get(), post_draws, gd.taa_copy_srv.get()};
          context->CSSetShaderResources(0, 3, srvs);
          ID3D11SamplerState* sampler = device_data.sampler_state_linear.get();
          context->CSSetSamplers(0, 1, &sampler);
@@ -1147,6 +1169,25 @@ public:
       // Upscaling: after DLSS ran this frame, redirect the tonemap and the final pass to the output resolution image
       if (gd.upscaling_frame && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
       {
+         if ((stages & reshade::api::shader_stage::pixel) != 0 && !gd.tonemap_upscaled && original_draw_dispatch_func && *original_draw_dispatch_func && gd.post_draws_copy)
+         {
+            // A post-TAA draw into the scene (lens flares / glow sprites): snapshot the scene right after it
+            ComPtr<ID3D11RenderTargetView> rtv;
+            native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
+            if (rtv)
+            {
+               ComPtr<ID3D11Resource> target;
+               rtv->GetResource(target.put());
+               if (target.get() == gd.scene_texture.get())
+               {
+                  (*original_draw_dispatch_func)();
+                  native_device_context->CopyResource(gd.post_draws_copy.get(), target.get());
+                  gd.post_draws_count++;
+                  gd.frame_stats.post_taa_draws++;
+                  return DrawOrDispatchOverrideType::Replaced;
+               }
+            }
+         }
          if ((stages & reshade::api::shader_stage::pixel) != 0 && !gd.tonemap_upscaled)
          {
             if (TryUpscaleTonemap(native_device, native_device_context, device_data, gd, original_draw_dispatch_func))
@@ -1276,7 +1317,7 @@ public:
             uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
          ImGui::Text("Texture mip LOD bias applied: %.2f", gd.last_mip_lod_bias);
-         ImGui::Text("Upscaling/frame: DLSS %u, tonemap %u, final %u, incomplete %u", s.upscaled_draws, s.tonemaps_upscaled, s.finals_upscaled, s.upscale_incomplete);
+         ImGui::Text("Upscaling/frame: DLSS %u, post-TAA draws %u, tonemap %u, final %u, incomplete %u", s.upscaled_draws, s.post_taa_draws, s.tonemaps_upscaled, s.finals_upscaled, s.upscale_incomplete);
          {
             // Distinct sub-pixel positions over the last frames (rounded to 1/1000 px)
             int unique = 0;
