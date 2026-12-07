@@ -3,28 +3,28 @@
 // game's buffer format). A CopyResource across formats silently no-ops, so the copy goes through the game's own UAV,
 // where the typed store converts.
 //
-// Sharpening: RCAS (Robust Contrast Adaptive Sharpening, AMD FidelityFX FSR 1, MIT license), run on a Reinhard-tonemapped
-// copy of the linear HDR color so its [0, 1] limiter works, then mapped back. The game's own TAA sharpens its output
-// (GstRender.TemporalAASharpening); DLSS doesn't, so this restores a comparable texture crispness.
+// Sharpening: RCAS (Robust Contrast Adaptive Sharpening, AMD FidelityFX FSR 1, MIT license). The game's own TAA sharpens
+// its output (GstRender.TemporalAASharpening); DLSS doesn't, so this restores a comparable texture crispness.
+// RCAS expects [0, 1] colors, but Frostbite's scene color is linear HDR with values up to ~100 (the TAA log-encodes it
+// around log2(100)). A global tonemap would squash it all near 1 (no sharpening, and sparkles when inverted), so each 3x3
+// neighbourhood is normalized by its own maximum instead: scale independent and exactly reversible. The result is always
+// clamped to the neighbourhood's min/max, so even past RCAS' usual strength no pixel can get brighter than its
+// surroundings (no sparkles fed to the game's bloom).
 Texture2D<float4> src : register(t0);   // Luma SR output (rgba16f), the resolve's real area
 RWTexture2D<float4> dst : register(u0); // the game's resolve target (can be padded, larger than "src")
 
 cbuffer SWSCopyConstants : register(b0)
 {
-   float sharpness; // 0 = plain copy, 1 = standard RCAS maximum, up to 2 = past the RCAS limit
+   float sharpness; // 0 = plain copy, 1 = standard RCAS maximum, up to 2 = stronger (still min/max limited)
    float3 padding;
 };
 
 static const float kRcasLimit = 0.25 - (1.0 / 16.0); // FSR_RCAS_LIMIT
 
-float3 Tonemap(float3 c) { return c / (1.0 + c); }
-float3 InverseTonemap(float3 t) { return t / max(1.0 - t, 1e-4); }
-
-float3 LoadTonemapped(int2 p, int2 size)
+float3 LoadColor(int2 p, int2 size)
 {
    float3 c = src.Load(int3(clamp(p, int2(0, 0), size - 1), 0)).rgb;
-   c = (c == c) ? max(c, 0.0) : 0.0; // no negatives or NaNs into the game's following passes
-   return Tonemap(c);
+   return (c == c) ? max(c, 0.0) : 0.0; // no negatives or NaNs into the game's following passes
 }
 
 [numthreads(8, 8, 1)]
@@ -39,33 +39,44 @@ void main(uint2 dtid : SV_DispatchThreadID)
 
    const int2 size = int2(src_w, src_h);
    const int2 p = int2(dtid);
+   const float3 center = LoadColor(p, size);
 
    [branch] if (sharpness <= 0.0)
    {
-      float3 c = src.Load(int3(p, 0)).rgb;
-      dst[dtid] = float4((c == c) ? max(c, 0.0) : 0.0, 1.0);
+      dst[dtid] = float4(center, 1.0);
+      return;
    }
-   else
-   {
-      float3 e = LoadTonemapped(p, size);
-      //  b
-      // d e f
-      //  h
-      const float3 b = LoadTonemapped(p + int2(0, -1), size);
-      const float3 d = LoadTonemapped(p + int2(-1, 0), size);
-      const float3 f = LoadTonemapped(p + int2(1, 0), size);
-      const float3 h = LoadTonemapped(p + int2(0, 1), size);
 
-      const float3 mn = min(min(min(b, d), min(f, h)), e);
-      const float3 mx = max(max(max(b, d), max(f, h)), e);
-      // Limiters: the lobe that keeps the result inside the local min/max (no ringing)
-      const float3 hit_min = mn / max(4.0 * mx, 1e-5);
-      const float3 hit_max = (1.0 - mx) / min(4.0 * mn - 4.0, -1e-5);
-      const float3 lobe_rgb = max(-hit_min, hit_max);
-      float lobe = max(-kRcasLimit, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * clamp(sharpness, 0.0, 2.0);
-      // Past sharpness 1 the lobe can exceed RCAS' limit: keep "4 * lobe + 1" well above 0 (at -0.25 it divides by zero)
-      lobe = max(lobe, -0.22);
-      e = saturate((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0));
-      dst[dtid] = float4(InverseTonemap(e), 1.0);
-   }
+   //  b
+   // d e f
+   //  h
+   float3 b = LoadColor(p + int2(0, -1), size);
+   float3 d = LoadColor(p + int2(-1, 0), size);
+   float3 f = LoadColor(p + int2(1, 0), size);
+   float3 h = LoadColor(p + int2(0, 1), size);
+   float3 e = center;
+
+   // Normalize the neighbourhood into [0, 0.5] (headroom for RCAS' upper limiter)
+   const float3 mx_raw = max(max(max(b, d), max(f, h)), e);
+   const float scale = max(max(mx_raw.r, max(mx_raw.g, mx_raw.b)) * 2.0, 1e-6);
+   const float inv_scale = 1.0 / scale;
+   b *= inv_scale;
+   d *= inv_scale;
+   f *= inv_scale;
+   h *= inv_scale;
+   e *= inv_scale;
+
+   const float3 mn = min(min(min(b, d), min(f, h)), e);
+   const float3 mx = max(max(max(b, d), max(f, h)), e);
+   // Limiters: the lobe that keeps the result inside [0, 1] around the local min/max
+   const float3 hit_min = mn / max(4.0 * mx, 1e-5);
+   const float3 hit_max = (1.0 - mx) / min(4.0 * mn - 4.0, -1e-5);
+   const float3 lobe_rgb = max(-hit_min, hit_max);
+   float lobe = max(-kRcasLimit, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * clamp(sharpness, 0.0, 2.0);
+   lobe = max(lobe, -0.22); // keep "4 * lobe + 1" well above 0 (at -0.25 it divides by zero)
+   float3 sharpened = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
+   // Never outside the neighbourhood's range: no overshoot, no sparkles
+   sharpened = clamp(sharpened, mn, mx);
+
+   dst[dtid] = float4(sharpened * scale, 1.0);
 }
