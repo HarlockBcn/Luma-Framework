@@ -154,33 +154,78 @@ namespace
          o[r] = m[r * 4 + 0] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + m[r * 4 + 3] * v[3];
    }
 
-   // The NDC offset the jittered projection adds: a point at jittered NDC (0, 0) lands at -jitter in the unjittered one.
-   // Returns false if the matrices don't give a plausible sub-pixel jitter with this register layout.
-   bool ComputeJitterNDC(const float* inv_jittered, const float* inv_unjittered, bool registers_are_rows, uint32_t width, uint32_t height, float& jx, float& jy)
+   Mat4 Multiply(const Mat4& a, const Mat4& b)
    {
+      Mat4 o;
+      for (int r = 0; r < 4; ++r)
+         for (int c = 0; c < 4; ++c)
+            o[r * 4 + c] = a[r * 4 + 0] * b[0 * 4 + c] + a[r * 4 + 1] * b[1 * 4 + c] + a[r * 4 + 2] * b[2 * 4 + c] + a[r * 4 + 3] * b[3 * 4 + c];
+      return o;
+   }
+
+   // The jitter is a clip space translation applied after the projection: VP_jittered = J * VP_unjittered, with
+   // J = identity except J[0][3] = jitter_x and J[1][3] = jitter_y (x' = x + jx * w). So J = VP_jittered * inv(VP_unjittered)
+   // = inverse(g_invJitteredViewProjection) * g_invUnjitteredViewProjection.
+   // With the wrong register layout (the matrices read transposed) the same product comes out transposed: the offsets land
+   // in row 3 instead. "structure_error" measures how far J is from that expected shape, which picks the right layout
+   // deterministically every frame.
+   bool ComputeJitterNDC(const float* inv_jittered, const float* inv_unjittered, bool registers_are_rows, float& jx, float& jy, double& structure_error)
+   {
+      structure_error = 1e30;
       const Mat4 inv_j = LoadMatrix(inv_jittered, registers_are_rows);
       const Mat4 inv_u = LoadMatrix(inv_unjittered, registers_are_rows);
-      Mat4 vp_u;
-      if (!Invert(inv_u, vp_u))
+      Mat4 vp_j;
+      if (!Invert(inv_j, vp_j))
          return false;
-      const double clip[4] = {0.0, 0.0, 0.5, 1.0};
-      double world[4];
-      Transform(inv_j, clip, world);
-      if (!std::isfinite(world[3]) || std::fabs(world[3]) < 1e-20)
+      Mat4 jm = Multiply(vp_j, inv_u);
+      const double w = jm[3 * 4 + 3];
+      if (!std::isfinite(w) || std::fabs(w) < 1e-12)
          return false;
-      double clip_u[4];
-      Transform(vp_u, world, clip_u);
-      if (!std::isfinite(clip_u[3]) || std::fabs(clip_u[3]) < 1e-20)
+      for (double& v : jm)
+         v /= w;
+      double error = 0.0;
+      for (int r = 0; r < 4; ++r)
+      {
+         for (int c = 0; c < 4; ++c)
+         {
+            if ((r == 0 || r == 1) && c == 3)
+               continue; // the jitter itself
+            const double expected = (r == c) ? 1.0 : 0.0;
+            const double v = jm[r * 4 + c];
+            if (!std::isfinite(v))
+               return false;
+            error += std::fabs(v - expected);
+         }
+      }
+      structure_error = error;
+      jx = float(jm[0 * 4 + 3]);
+      jy = float(jm[1 * 4 + 3]);
+      return std::isfinite(jm[0 * 4 + 3]) && std::isfinite(jm[1 * 4 + 3]);
+   }
+
+   // Both layouts are evaluated; the one whose J has the expected shape wins. Fails if neither matches well, or the jitter
+   // isn't sub-pixel.
+   bool ComputeJitterNDCAutoLayout(const float* inv_jittered, const float* inv_unjittered, uint32_t width, uint32_t height, float& jx, float& jy, int& layout, double (&errors)[2])
+   {
+      float x[2] = {}, y[2] = {};
+      bool ok[2];
+      for (int l = 0; l < 2; ++l)
+         ok[l] = ComputeJitterNDC(inv_jittered, inv_unjittered, l == 1, x[l], y[l], errors[l]);
+      int best = (ok[1] && (!ok[0] || errors[1] < errors[0])) ? 1 : 0;
+      if (!ok[best])
          return false;
-      const double x = -clip_u[0] / clip_u[3];
-      const double y = -clip_u[1] / clip_u[3];
-      if (!std::isfinite(x) || !std::isfinite(y))
+      // Float matrices of a large world: allow some numerical noise, but a wrong layout is off by whole units. If the
+      // noise is larger than expected, a layout that is still far better than the other one is accepted too.
+      constexpr double kMaxStructureError = 1e-2;
+      const double other_error = ok[1 - best] ? errors[1 - best] : 1e30;
+      if (errors[best] > kMaxStructureError && errors[best] * 100.0 > other_error)
          return false;
       // Sub-pixel: |offset| <= 1 pixel (with some margin for rounding)
-      if (std::fabs(x) * 0.5 * width > 1.01 || std::fabs(y) * 0.5 * height > 1.01)
+      if (std::fabs(x[best]) * 0.5 * width > 1.01 || std::fabs(y[best]) * 0.5 * height > 1.01)
          return false;
-      jx = float(x);
-      jy = float(y);
+      jx = x[best];
+      jy = y[best];
+      layout = best;
       return true;
    }
 } // namespace
@@ -210,7 +255,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Buffer> copy_cb; // Luma_SWS_CopyColor's constants (sharpness)
    float copy_cb_sharpness = -1.f;
    bool sr_output_recreated = false;
-   int jitter_layout = -1; // -1 unknown, 0 column registers, 1 row registers
+   int jitter_layout = -1; // -1 unknown, 0 column registers, 1 row registers (picked every frame)
+   double last_layout_errors[2] = {0.0, 0.0};
 
    // ---- Diagnostics (shown in the overlay) ----
    struct Stats
@@ -465,23 +511,10 @@ class StarWarsSquadrons final : public Game
       const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
       const float* inv_u = reinterpret_cast<const float*>(cb_data + kTaaCbInvUnjitteredVPOffset);
       float jx = 0.f, jy = 0.f;
-      bool jitter_ok = false;
-      if (gd.jitter_layout >= 0)
-      {
-         jitter_ok = ComputeJitterNDC(inv_j, inv_u, gd.jitter_layout == 1, w, h, jx, jy);
-      }
-      if (!jitter_ok)
-      {
-         for (int layout = 0; layout < 2 && !jitter_ok; ++layout)
-         {
-            if (ComputeJitterNDC(inv_j, inv_u, layout == 1, w, h, jx, jy))
-            {
-               jitter_ok = true;
-               if (jx != 0.f || jy != 0.f)
-                  gd.jitter_layout = layout; // lock it once a real jitter confirms it
-            }
-         }
-      }
+      int layout = -1;
+      const bool jitter_ok = ComputeJitterNDCAutoLayout(inv_j, inv_u, w, h, jx, jy, layout, gd.last_layout_errors);
+      if (jitter_ok)
+         gd.jitter_layout = layout;
       if (!jitter_ok)
       {
          gd.frame_stats.jitter_misses++;
@@ -728,7 +761,7 @@ public:
             uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
          ImGui::Text("Constants: source %s, misses %u, jitter misses %u", gd.last_cb_source, s.cb_misses, s.jitter_misses);
-         ImGui::Text("Jitter (px): %+.4f, %+.4f  layout %d", gd.last_jitter_px_x, gd.last_jitter_px_y, gd.jitter_layout);
+         ImGui::Text("Jitter (px): %+.4f, %+.4f  layout %d (shape error: %.2e / %.2e)", gd.last_jitter_px_x, gd.last_jitter_px_y, gd.jitter_layout, gd.last_layout_errors[0], gd.last_layout_errors[1]);
          {
             const std::shared_lock lock(g_taa_hashes_mutex);
             ImGui::Text("TAA shader permutations seen: %zu", g_taa_hashes.size());
