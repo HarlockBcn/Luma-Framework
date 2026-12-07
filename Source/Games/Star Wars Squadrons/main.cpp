@@ -281,6 +281,12 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    uint2 last_texture_size = {0, 0}; // its (padded) textures
    const char* last_cb_source = "none";
    float last_mip_lod_bias = 0.f;
+   // The last frames' jitter (in pixels), to show how many distinct sub-pixel positions the game cycles through
+   static constexpr int kJitterHistory = 64;
+   float jitter_history_x[kJitterHistory] = {};
+   float jitter_history_y[kJitterHistory] = {};
+   int jitter_history_count = 0;
+   int jitter_history_next = 0;
 };
 
 class StarWarsSquadrons final : public Game
@@ -584,6 +590,10 @@ class StarWarsSquadrons final : public Game
       const float jitter_px_y = (g_jitter_flip_y ? 1.f : -1.f) * jy * 0.5f * rh;
       gd.last_jitter_px_x = jitter_px_x;
       gd.last_jitter_px_y = jitter_px_y;
+      gd.jitter_history_x[gd.jitter_history_next] = jitter_px_x;
+      gd.jitter_history_y[gd.jitter_history_next] = jitter_px_y;
+      gd.jitter_history_next = (gd.jitter_history_next + 1) % StarWarsSquadronsGameDeviceData::kJitterHistory;
+      gd.jitter_history_count = (std::min)(gd.jitter_history_count + 1, StarWarsSquadronsGameDeviceData::kJitterHistory);
 
       const SR::SuperResolutionImpl::DrawData draw_data = {
          .reset = device_data.force_reset_sr || output_resized,
@@ -786,6 +796,32 @@ public:
             uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
          ImGui::Text("Texture mip LOD bias applied: %.2f", gd.last_mip_lod_bias);
+         {
+            // Distinct sub-pixel positions over the last frames (rounded to 1/1000 px)
+            int unique = 0;
+            float min_x = 1e9f, max_x = -1e9f, min_y = 1e9f, max_y = -1e9f;
+            int32_t seen[StarWarsSquadronsGameDeviceData::kJitterHistory][2];
+            for (int i = 0; i < gd.jitter_history_count; ++i)
+            {
+               const float x = gd.jitter_history_x[i], y = gd.jitter_history_y[i];
+               min_x = (std::min)(min_x, x);
+               max_x = (std::max)(max_x, x);
+               min_y = (std::min)(min_y, y);
+               max_y = (std::max)(max_y, y);
+               const int32_t qx = int32_t(std::lround(x * 1000.f)), qy = int32_t(std::lround(y * 1000.f));
+               bool found = false;
+               for (int k = 0; k < unique && !found; ++k)
+                  found = (seen[k][0] == qx && seen[k][1] == qy);
+               if (!found)
+               {
+                  seen[unique][0] = qx;
+                  seen[unique][1] = qy;
+                  ++unique;
+               }
+            }
+            if (gd.jitter_history_count > 0)
+               ImGui::Text("Jitter phases (last %d frames): %d distinct, x [%+.3f, %+.3f], y [%+.3f, %+.3f] px", gd.jitter_history_count, unique, min_x, max_x, min_y, max_y);
+         }
          ImGui::Text("Constants: source %s, misses %u, jitter misses %u", gd.last_cb_source, s.cb_misses, s.jitter_misses);
          ImGui::Text("Jitter (px): %+.4f, %+.4f  layout %d (shape error: %.2e / %.2e)", gd.last_jitter_px_x, gd.last_jitter_px_y, gd.jitter_layout, gd.last_layout_errors[0], gd.last_layout_errors[1]);
          {
