@@ -62,6 +62,10 @@ namespace
    constexpr float kDefaultSharpness = 1.0f;
    constexpr float kMaxSharpness = 2.0f; // above 1 RCAS goes past its usual limit (its local min/max limiter still applies)
    float g_sharpness = kDefaultSharpness;
+   // Texture mip LOD bias while DLSS runs, on top of log2(render / output). NVIDIA's guidance is -1 (so -1 at DLAA): DLSS
+   // turns the extra texture detail into real detail instead of shimmering.
+   constexpr float kDefaultLodBias = -1.0f;
+   float g_lod_bias = kDefaultLodBias;
    bool g_debug_overlay = false;
 
    // ---- TAA resolve detection ----
@@ -276,6 +280,7 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    uint2 last_taa_size = {0, 0};     // the resolve's real area (its constants)
    uint2 last_texture_size = {0, 0}; // its (padded) textures
    const char* last_cb_source = "none";
+   float last_mip_lod_bias = 0.f;
 };
 
 class StarWarsSquadrons final : public Game
@@ -707,6 +712,18 @@ public:
       gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
       gd.last_frame_stats = gd.frame_stats;
       gd.frame_stats = {};
+
+      // Texture mip LOD bias, picked up by the game's (anisotropic) samplers as they are bound. Vanilla (0) without DLSS.
+      const bool sr_drawing = gd.sr_active && gd.last_frame_stats.sr_draws > 0;
+      const float render_height = (std::max)(device_data.render_resolution.y, 1.f);
+      const float output_height = (std::max)(device_data.output_resolution.y, 1.f);
+      const float mip_lod_bias = sr_drawing ? (std::log2(render_height / (std::max)(render_height, output_height)) + g_lod_bias) : 0.f;
+      gd.last_mip_lod_bias = mip_lod_bias;
+      if (!custom_texture_mip_lod_bias_offset && device_data.texture_mip_lod_bias_offset != mip_lod_bias)
+      {
+         const std::unique_lock lock(s_mutex_samplers);
+         device_data.texture_mip_lod_bias_offset = mip_lod_bias;
+      }
    }
 
    void CleanExtraSRResources(DeviceData& device_data) override
@@ -723,6 +740,8 @@ public:
       reshade::get_config_value(nullptr, NAME, "SWS_MVJittered", g_mv_jittered);
       reshade::get_config_value(nullptr, NAME, "SWS_AutoExposure", g_auto_exposure);
       reshade::get_config_value(nullptr, NAME, "SWS_Sharpness", g_sharpness);
+      reshade::get_config_value(nullptr, NAME, "SWS_LodBias", g_lod_bias);
+      g_lod_bias = std::clamp(g_lod_bias, -2.f, 0.f);
       g_sharpness = std::clamp(g_sharpness, 0.f, kMaxSharpness);
       reshade::get_config_value(nullptr, NAME, "SWS_DebugOverlay", g_debug_overlay);
    }
@@ -752,6 +771,12 @@ public:
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("RCAS sharpening applied to the DLSS output.\nThe game's TAA sharpens its own image, DLSS doesn't: raise this to recover texture crispness.\n0 = off, 1 = standard RCAS maximum, up to 2 = extra strong.");
       DrawResetButton(g_sharpness, kDefaultSharpness, "SWS_Sharpness");
+      ImGui::SliderFloat("Texture LOD Bias", &g_lod_bias, -2.f, 0.f, "%.2f");
+      if (ImGui::IsItemDeactivatedAfterEdit())
+         reshade::set_config_value(nullptr, NAME, "SWS_LodBias", g_lod_bias);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("Makes the game sample sharper texture mips while DLSS is active.\nDLSS turns the extra detail into real texture detail (NVIDIA recommends -1).\nLower values = more detail, but can shimmer. 0 = game default.");
+      DrawResetButton(g_lod_bias, kDefaultLodBias, "SWS_LodBias");
       DrawSettingCheckbox("DLSS Auto Exposure", "SWS_AutoExposure", g_auto_exposure, true, "Let DLSS compute the exposure itself (recommended).");
 
       if (ImGui::TreeNode("Diagnostics"))
@@ -760,6 +785,7 @@ public:
          ImGui::Text("TAA size: %ux%u (textures %ux%u), output size: %ux%u", gd.last_taa_size.x, gd.last_taa_size.y, gd.last_texture_size.x, gd.last_texture_size.y,
             uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
+         ImGui::Text("Texture mip LOD bias applied: %.2f", gd.last_mip_lod_bias);
          ImGui::Text("Constants: source %s, misses %u, jitter misses %u", gd.last_cb_source, s.cb_misses, s.jitter_misses);
          ImGui::Text("Jitter (px): %+.4f, %+.4f  layout %d (shape error: %.2e / %.2e)", gd.last_jitter_px_x, gd.last_jitter_px_y, gd.jitter_layout, gd.last_layout_errors[0], gd.last_layout_errors[1]);
          {
@@ -808,6 +834,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Core's display composition (HDR encoding, gamma correction, UI composition) is meant for upgraded swapchains: on
       // the game's 8 bit SDR one it would only alter the image (and asserts on the format)
       force_disable_display_composition = true;
+      // Lets Core override the game's samplers (mip LOD bias while DLSS runs, see "SWS_LodBias"). Boot time only.
+      enable_samplers_upgrade = true;
 
       game = new StarWarsSquadrons();
    }
