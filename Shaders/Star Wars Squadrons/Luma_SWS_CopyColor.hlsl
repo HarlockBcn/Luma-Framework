@@ -7,9 +7,8 @@
 // its output (GstRender.TemporalAASharpening); DLSS doesn't, so this restores a comparable texture crispness.
 // RCAS expects [0, 1] colors, but Frostbite's scene color is linear HDR with values up to ~100 (the TAA log-encodes it
 // around log2(100)). A global tonemap would squash it all near 1 (no sharpening, and sparkles when inverted), so each 3x3
-// neighbourhood is normalized by its own maximum instead: scale independent and exactly reversible. The result is always
-// clamped to the neighbourhood's min/max, so even past RCAS' usual strength no pixel can get brighter than its
-// surroundings (no sparkles fed to the game's bloom).
+// neighbourhood is normalized by its own maximum instead: scale independent and exactly reversible, and bounded (a pixel can
+// at most reach twice its neighbourhood's maximum, so no sparkles are fed to the game's bloom).
 Texture2D<float4> src : register(t0);   // Luma SR output (rgba16f), the resolve's real area
 RWTexture2D<float4> dst : register(u0); // the game's resolve target (can be padded, larger than "src")
 
@@ -75,8 +74,10 @@ void main(uint2 dtid : SV_DispatchThreadID)
    float lobe = max(-kRcasLimit, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * clamp(sharpness, 0.0, 2.0);
    lobe = max(lobe, -0.22); // keep "4 * lobe + 1" well above 0 (at -0.25 it divides by zero)
    float3 sharpened = (lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0);
-   // Never outside the neighbourhood's range: no overshoot, no sparkles
-   sharpened = clamp(sharpened, mn, mx);
+   // Bounded overshoot: sharpening fine texture detail means pushing a local peak past its neighbours, so a strict
+   // [min, max] clamp would cancel it. Allow up to 75% of the local range beyond it (never negative).
+   const float3 overshoot = (mx - mn) * 0.75;
+   sharpened = clamp(sharpened, max(mn - overshoot, 0.0), mx + overshoot);
 
    dst[dtid] = float4(sharpened * scale, 1.0);
 }
