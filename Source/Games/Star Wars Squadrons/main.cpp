@@ -1,11 +1,20 @@
 // Star Wars Squadrons DLSS Mod - created by Harlock.
 // Luma Framework module for STAR WARS: Squadrons (Frostbite 3, D3D11).
-// Goal: replace the game's TAA resolve with DLSS (DLAA or upscaling), with live settings in the ReShade overlay.
 //
-// Stage 1 (current): discovery build. Development builds dump every shader the game compiles (by hash) to
-// "Shaders/Star Wars Squadrons" and Luma's graphics analyzer (ReShade overlay -> Luma -> Dev) can capture a frame,
-// so we can identify the TAA resolve pass, its inputs (color, history, depth, velocity) and the camera jitter.
-// The DLSS replacement itself will be ported from the "Mass Effect Andromeda" module (same engine family).
+// Replaces the game's TAA resolve with DLSS (stage 1: DLAA at the game's render resolution).
+//
+// How the game's TAA works (from the dumped shaders):
+// - The resolve is a compute shader with ~276 permutations. All of them share the same reflection names, so instead of a
+//   hardcoded hash list they are detected at creation time by their resource names (see "IsTAAResolveBytecode").
+// - Bindings: t0 depth (reverse-Z), t1 velocity (float2, NDC current->previous, camera + objects), t2 history velocity
+//   magnitude, t3 scene color (linear HDR), t4 history; u0 velocity magnitude, u3 resolved color, u4 history output.
+// - History UV = UV - velocity * (0.5, -0.5): in pixels the previous position is current + velocity * (-0.5 W, +0.5 H),
+//   the same convention as Mass Effect Andromeda (DLSS MV scale = (-0.5 W, +0.5 H)).
+// - cb0 ("ShaderConstants", 320 bytes): g_width/g_height at 0, g_invJitteredViewProjection at 128 and
+//   g_invUnjitteredViewProjection at 192. The sub-pixel jitter is recovered from those two matrices every frame.
+//
+// The native resolve always runs first (it keeps the engine's history and velocity magnitude textures valid, so switching
+// back to TAA is seamless), then DLSS overwrites its color output (u3).
 
 #define GAME_STAR_WARS_SQUADRONS 1
 
@@ -16,23 +25,686 @@
 #define AVOID_INPUT_LOSS 1
 
 #define GEOMETRY_SHADER_SUPPORT 0
+// We re-issue the native resolve ourselves before DLSS: Core only provides "original_draw_dispatch_func" outside of
+// development builds with this set.
+#define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
 
 #include "..\..\Core\core.hpp"
+#include <d3d11_1.h> // ID3D11DeviceContext1 (bound-range CB queries)
+#include <shared_mutex>
+#include <unordered_set>
+#include <unordered_map>
+#include <array>
+#include <cmath>
 
 namespace
 {
    constexpr const char* kModDisplayName = "Star Wars Squadrons DLSS Mod";
    constexpr const char* kModAuthor = "Harlock";
    constexpr const char* kModWebsite = "https://github.com/HarlockBcn/swsquadrons_dlss_mod";
-}
+
+   // TAA resolve cb0 layout (see the file header)
+   constexpr uint32_t kTaaCbSize = 320;
+   constexpr uint32_t kTaaCbWidthOffset = 0;
+   constexpr uint32_t kTaaCbInvJitteredVPOffset = 128;
+   constexpr uint32_t kTaaCbInvUnjitteredVPOffset = 192;
+
+   // ---- Persisted settings (ReShade.ini, section [Luma]; see docs/settings-contract.md) ----
+   // Calibration of the engine -> DLSS conventions. The defaults come from the shader analysis; they are exposed so a
+   // wrong sign can be fixed live without a rebuild.
+   bool g_mv_flip_x = true;   // MV X scale = -0.5 * W
+   bool g_mv_flip_y = true;   // MV Y scale = +0.5 * H
+   bool g_jitter_flip_x = false; // jitter X = -j.x * 0.5 * W
+   bool g_jitter_flip_y = true;  // jitter Y = +j.y * 0.5 * H
+   bool g_mv_jittered = false;
+   bool g_auto_exposure = true;
+   bool g_debug_overlay = false;
+
+   // ---- TAA resolve detection ----
+   std::shared_mutex g_taa_hashes_mutex;
+   std::unordered_set<uint32_t> g_taa_hashes;
+
+   bool ContainsBytes(const uint8_t* data, size_t size, const char* needle)
+   {
+      const size_t n = strlen(needle);
+      if (n == 0 || size < n)
+         return false;
+      const uint8_t first = uint8_t(needle[0]);
+      for (size_t i = 0; i + n <= size; ++i)
+      {
+         if (data[i] == first && memcmp(data + i, needle, n) == 0)
+            return true;
+      }
+      return false;
+   }
+
+   // The resolve's reflection (RDEF chunk) keeps its resource names
+   bool IsTAAResolveBytecode(const uint8_t* code, size_t size)
+   {
+      return ContainsBytes(code, size, "g_historyInputTexture0") && ContainsBytes(code, size, "g_velocityTexture") &&
+             ContainsBytes(code, size, "g_outputTexture0") && ContainsBytes(code, size, "g_invJitteredViewProjection");
+   }
+
+   bool IsTAAResolveHash(uint32_t hash)
+   {
+      const std::shared_lock lock(g_taa_hashes_mutex);
+      return g_taa_hashes.contains(hash);
+   }
+
+   // ---- 4x4 matrix helpers (double precision: the jitter is a tiny delta between two large matrices) ----
+   using Mat4 = std::array<double, 16>; // m[r * 4 + c], column vectors (v' = M * v)
+
+   Mat4 LoadMatrix(const float* f, bool registers_are_rows)
+   {
+      Mat4 m;
+      for (int r = 0; r < 4; ++r)
+         for (int c = 0; c < 4; ++c)
+            m[r * 4 + c] = registers_are_rows ? f[r * 4 + c] : f[c * 4 + r];
+      return m;
+   }
+
+   bool Invert(const Mat4& in, Mat4& out)
+   {
+      double a[4][8];
+      for (int r = 0; r < 4; ++r)
+      {
+         for (int c = 0; c < 4; ++c)
+         {
+            a[r][c] = in[r * 4 + c];
+            a[r][c + 4] = (r == c) ? 1.0 : 0.0;
+         }
+      }
+      for (int col = 0; col < 4; ++col)
+      {
+         int pivot = col;
+         for (int r = col + 1; r < 4; ++r)
+            if (std::fabs(a[r][col]) > std::fabs(a[pivot][col]))
+               pivot = r;
+         if (std::fabs(a[pivot][col]) < 1e-30)
+            return false;
+         if (pivot != col)
+            for (int c = 0; c < 8; ++c)
+               std::swap(a[pivot][c], a[col][c]);
+         const double inv = 1.0 / a[col][col];
+         for (int c = 0; c < 8; ++c)
+            a[col][c] *= inv;
+         for (int r = 0; r < 4; ++r)
+         {
+            if (r == col)
+               continue;
+            const double f = a[r][col];
+            if (f != 0.0)
+               for (int c = 0; c < 8; ++c)
+                  a[r][c] -= f * a[col][c];
+         }
+      }
+      for (int r = 0; r < 4; ++r)
+         for (int c = 0; c < 4; ++c)
+            out[r * 4 + c] = a[r][c + 4];
+      return true;
+   }
+
+   void Transform(const Mat4& m, const double v[4], double o[4])
+   {
+      for (int r = 0; r < 4; ++r)
+         o[r] = m[r * 4 + 0] * v[0] + m[r * 4 + 1] * v[1] + m[r * 4 + 2] * v[2] + m[r * 4 + 3] * v[3];
+   }
+
+   // The NDC offset the jittered projection adds: a point at jittered NDC (0, 0) lands at -jitter in the unjittered one.
+   // Returns false if the matrices don't give a plausible sub-pixel jitter with this register layout.
+   bool ComputeJitterNDC(const float* inv_jittered, const float* inv_unjittered, bool registers_are_rows, uint32_t width, uint32_t height, float& jx, float& jy)
+   {
+      const Mat4 inv_j = LoadMatrix(inv_jittered, registers_are_rows);
+      const Mat4 inv_u = LoadMatrix(inv_unjittered, registers_are_rows);
+      Mat4 vp_u;
+      if (!Invert(inv_u, vp_u))
+         return false;
+      const double clip[4] = {0.0, 0.0, 0.5, 1.0};
+      double world[4];
+      Transform(inv_j, clip, world);
+      if (!std::isfinite(world[3]) || std::fabs(world[3]) < 1e-20)
+         return false;
+      double clip_u[4];
+      Transform(vp_u, world, clip_u);
+      if (!std::isfinite(clip_u[3]) || std::fabs(clip_u[3]) < 1e-20)
+         return false;
+      const double x = -clip_u[0] / clip_u[3];
+      const double y = -clip_u[1] / clip_u[3];
+      if (!std::isfinite(x) || !std::isfinite(y))
+         return false;
+      // Sub-pixel: |offset| <= 1 pixel (with some margin for rounding)
+      if (std::fabs(x) * 0.5 * width > 1.01 || std::fabs(y) * 0.5 * height > 1.01)
+         return false;
+      jx = float(x);
+      jy = float(y);
+      return true;
+   }
+} // namespace
+
+struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
+{
+   // ---- CPU copies of the dynamic constant buffers (no GPU readback) ----
+   // Large NO_OVERWRITE rings: the mapped pointer stays valid, read by bound offset (as in Mass Effect Andromeda).
+   struct RingRec
+   {
+      uint64_t handle = 0;
+      const uint8_t* data = nullptr; // nullptr = banned (seen DISCARD-mapped)
+      uint64_t size = 0;
+   };
+   static constexpr int kMaxRings = 16;
+   std::shared_mutex cb_mutex;
+   RingRec rings[kMaxRings] = {};
+   int ring_count = 0;
+   // Small DISCARD-mapped CBs: copied at unmap, keyed by handle
+   std::unordered_map<uint64_t, std::array<uint8_t, kTaaCbSize>> small_cb_shadows;
+
+   ID3D11DeviceContext1* immediate_context1 = nullptr; // non-owning
+
+   // ---- SR ----
+   bool sr_active = false;
+   ComPtr<ID3D11ShaderResourceView> sr_output_srv;
+   bool sr_output_recreated = false;
+   int jitter_layout = -1; // -1 unknown, 0 column registers, 1 row registers
+
+   // ---- Diagnostics (shown in the overlay) ----
+   struct Stats
+   {
+      uint32_t taa_resolves = 0;
+      uint32_t taa_deferred = 0;
+      uint32_t taa_size_mismatch = 0;
+      uint32_t cb_misses = 0;
+      uint32_t jitter_misses = 0;
+      uint32_t sr_draws = 0;
+      uint32_t sr_failures = 0;
+   };
+   Stats frame_stats;      // being accumulated this frame
+   Stats last_frame_stats; // shown
+   float last_jitter_px_x = 0.f;
+   float last_jitter_px_y = 0.f;
+   uint2 last_taa_size = {0, 0};
+   const char* last_cb_source = "none";
+};
 
 class StarWarsSquadrons final : public Game
 {
+   static StarWarsSquadronsGameDeviceData& GetGameDeviceData(DeviceData& device_data)
+   {
+      return *static_cast<StarWarsSquadronsGameDeviceData*>(device_data.game);
+   }
+
+   // ---------------------------------------------------------------- events ----------------------------------------------------------------
+
+   static void OnInitPipeline(reshade::api::device* device, reshade::api::pipeline_layout layout, uint32_t subobject_count, const reshade::api::pipeline_subobject* subobjects, reshade::api::pipeline pipeline)
+   {
+      for (uint32_t i = 0; i < subobject_count; ++i)
+      {
+         if (subobjects[i].type != reshade::api::pipeline_subobject_type::compute_shader || subobjects[i].data == nullptr)
+            continue;
+         const auto* desc = static_cast<const reshade::api::shader_desc*>(subobjects[i].data);
+         if (desc->code == nullptr || desc->code_size == 0)
+            continue;
+         const auto* code = static_cast<const uint8_t*>(desc->code);
+         if (!IsTAAResolveBytecode(code, desc->code_size))
+            continue;
+         const uint32_t hash = Shader::BinToHash(code, desc->code_size);
+         const std::unique_lock lock(g_taa_hashes_mutex);
+         g_taa_hashes.insert(hash);
+      }
+   }
+
+   // Per thread: the small DISCARD maps waiting for their unmap
+   struct PendingMap
+   {
+      uint64_t handle;
+      const uint8_t* data;
+   };
+   static inline thread_local PendingMap tls_pending_maps[8] = {};
+   static inline thread_local int tls_pending_count = 0;
+
+   static void OnMapBufferRegion(reshade::api::device* device, reshade::api::resource resource, uint64_t offset, uint64_t size, reshade::api::map_access access, void** data)
+   {
+      if (data == nullptr || *data == nullptr)
+         return;
+      const bool discard = access == reshade::api::map_access::write_discard;
+      const bool no_overwrite = access == reshade::api::map_access::write_only;
+      if (!discard && !no_overwrite)
+         return;
+      DeviceData* device_data = device->get_private_data<DeviceData>();
+      if (device_data == nullptr || !device_data->game)
+         return;
+      ID3D11Buffer* buffer = reinterpret_cast<ID3D11Buffer*>(resource.handle);
+      D3D11_BUFFER_DESC bd = {};
+      buffer->GetDesc(&bd);
+      if ((bd.BindFlags & D3D11_BIND_CONSTANT_BUFFER) == 0 || bd.Usage != D3D11_USAGE_DYNAMIC)
+         return;
+      auto& gd = GetGameDeviceData(*device_data);
+
+      if (bd.ByteWidth >= 65536)
+      {
+         const std::unique_lock lock(gd.cb_mutex);
+         for (int i = 0; i < gd.ring_count; ++i)
+         {
+            if (gd.rings[i].handle != resource.handle)
+               continue;
+            if (discard)
+               gd.rings[i].data = nullptr; // the old allocation may be freed: never read it again
+            else if (gd.rings[i].data != nullptr)
+               gd.rings[i].data = static_cast<const uint8_t*>(*data);
+            return;
+         }
+         if (!discard && gd.ring_count < StarWarsSquadronsGameDeviceData::kMaxRings)
+         {
+            gd.rings[gd.ring_count++] = {.handle = resource.handle, .data = static_cast<const uint8_t*>(*data), .size = bd.ByteWidth};
+         }
+         return;
+      }
+
+      // Small per-pass CB of exactly the resolve's size: copy its contents when the game unmaps it
+      if (discard && bd.ByteWidth == kTaaCbSize && tls_pending_count < int(std::size(tls_pending_maps)))
+      {
+         tls_pending_maps[tls_pending_count++] = {resource.handle, static_cast<const uint8_t*>(*data)};
+      }
+   }
+
+   static void OnUnmapBufferRegion(reshade::api::device* device, reshade::api::resource resource)
+   {
+      for (int i = 0; i < tls_pending_count; ++i)
+      {
+         if (tls_pending_maps[i].handle != resource.handle)
+            continue;
+         const PendingMap pending = tls_pending_maps[i];
+         tls_pending_maps[i] = tls_pending_maps[--tls_pending_count];
+         DeviceData* device_data = device->get_private_data<DeviceData>();
+         if (device_data == nullptr || !device_data->game)
+            return;
+         auto& gd = GetGameDeviceData(*device_data);
+         std::array<uint8_t, kTaaCbSize> copy;
+         memcpy(copy.data(), pending.data, kTaaCbSize);
+         const std::unique_lock lock(gd.cb_mutex);
+         gd.small_cb_shadows[resource.handle] = copy;
+         return;
+      }
+   }
+
+   static void OnDestroyResource(reshade::api::device* device, reshade::api::resource resource)
+   {
+      DeviceData* device_data = device->get_private_data<DeviceData>();
+      if (device_data == nullptr || !device_data->game)
+         return;
+      auto& gd = GetGameDeviceData(*device_data);
+      const std::unique_lock lock(gd.cb_mutex);
+      for (int i = 0; i < gd.ring_count; ++i)
+      {
+         if (gd.rings[i].handle == resource.handle)
+         {
+            gd.rings[i] = gd.rings[--gd.ring_count];
+            break;
+         }
+      }
+      gd.small_cb_shadows.erase(resource.handle);
+   }
+
+   // ---------------------------------------------------------------- TAA -> DLSS ----------------------------------------------------------------
+
+   // Copies the resolve's cb0 (as bound at the dispatch) into "out". Returns the source name, or nullptr.
+   static const char* ReadTaaConstants(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd, uint8_t (&out)[kTaaCbSize])
+   {
+      if (!gd.immediate_context1)
+      {
+         ComPtr<ID3D11DeviceContext1> context1;
+         if (SUCCEEDED(context->QueryInterface(context1.put())))
+            gd.immediate_context1 = context1.get();
+      }
+      ID3D11Buffer* cb = nullptr;
+      UINT first_constant = 0, num_constants = 0;
+      if (gd.immediate_context1)
+         gd.immediate_context1->CSGetConstantBuffers1(0, 1, &cb, &first_constant, &num_constants);
+      else
+         context->CSGetConstantBuffers(0, 1, &cb);
+      if (!cb)
+         return nullptr;
+      const uint64_t handle = reinterpret_cast<uint64_t>(cb);
+      cb->Release(); // only the handle is needed
+      const uint64_t byte_offset = uint64_t(first_constant) * 16u;
+
+      const std::shared_lock lock(gd.cb_mutex);
+      for (int i = 0; i < gd.ring_count; ++i)
+      {
+         const auto& ring = gd.rings[i];
+         if (ring.handle != handle || ring.data == nullptr || byte_offset + kTaaCbSize > ring.size)
+            continue;
+         memcpy(out, ring.data + byte_offset, kTaaCbSize);
+         return "ring";
+      }
+      if (first_constant == 0)
+      {
+         if (const auto it = gd.small_cb_shadows.find(handle); it != gd.small_cb_shadows.end())
+         {
+            memcpy(out, it->second.data(), kTaaCbSize);
+            return "discard";
+         }
+      }
+      return nullptr;
+   }
+
+   static DrawOrDispatchOverrideType ReplaceTAAResolve(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd,
+      std::function<void()>* original_draw_dispatch_func)
+   {
+      SR::InstanceData* const sr_instance_data = (gd.sr_active ? device_data.GetSRInstanceData() : nullptr);
+      if (!sr_instance_data || original_draw_dispatch_func == nullptr || !*original_draw_dispatch_func)
+         return DrawOrDispatchOverrideType::None;
+
+      ComPtr<ID3D11ShaderResourceView> srv_depth, srv_mvs, srv_color;
+      native_device_context->CSGetShaderResources(0, 1, srv_depth.put()); // t0
+      native_device_context->CSGetShaderResources(1, 1, srv_mvs.put());   // t1
+      native_device_context->CSGetShaderResources(3, 1, srv_color.put()); // t3
+      ComPtr<ID3D11UnorderedAccessView> uav_resolved;
+      native_device_context->CSGetUnorderedAccessViews(3, 1, uav_resolved.put()); // u3
+      if (!srv_depth || !srv_mvs || !srv_color || !uav_resolved)
+         return DrawOrDispatchOverrideType::None;
+
+      ComPtr<ID3D11Resource> res_depth, res_mvs, res_color, res_resolved;
+      srv_depth->GetResource(res_depth.put());
+      srv_mvs->GetResource(res_mvs.put());
+      srv_color->GetResource(res_color.put());
+      uav_resolved->GetResource(res_resolved.put());
+
+      D3D11_TEXTURE2D_DESC color_desc = {}, resolved_desc = {};
+      {
+         ComPtr<ID3D11Texture2D> tex;
+         if (SUCCEEDED(res_color->QueryInterface(tex.put())))
+            tex->GetDesc(&color_desc);
+      }
+      {
+         ComPtr<ID3D11Texture2D> tex;
+         if (SUCCEEDED(res_resolved->QueryInterface(tex.put())))
+            tex->GetDesc(&resolved_desc);
+      }
+      const uint32_t w = color_desc.Width, h = color_desc.Height;
+      gd.last_taa_size = {w, h};
+      // Stage 1 is DLAA only: the main view resolves at the output size. Other views (smaller ones like holograms or render
+      // scale != 100%) keep the native TAA.
+      if (w == 0 || h == 0 || resolved_desc.Width != w || resolved_desc.Height != h || w != uint32_t(device_data.output_resolution.x) || h != uint32_t(device_data.output_resolution.y))
+      {
+         gd.frame_stats.taa_size_mismatch++;
+         return DrawOrDispatchOverrideType::None;
+      }
+
+      // This frame's jitter, from the resolve's own constants
+      uint8_t cb_data[kTaaCbSize];
+      const char* cb_source = ReadTaaConstants(native_device_context, gd, cb_data);
+      if (!cb_source)
+      {
+         gd.frame_stats.cb_misses++;
+         return DrawOrDispatchOverrideType::None;
+      }
+      gd.last_cb_source = cb_source;
+      uint32_t cb_width = 0, cb_height = 0;
+      memcpy(&cb_width, cb_data + kTaaCbWidthOffset, 4);
+      memcpy(&cb_height, cb_data + kTaaCbWidthOffset + 4, 4);
+      if (cb_width != w || cb_height != h)
+      {
+         gd.frame_stats.cb_misses++; // stale or wrong buffer: never feed DLSS a wrong jitter
+         return DrawOrDispatchOverrideType::None;
+      }
+      const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
+      const float* inv_u = reinterpret_cast<const float*>(cb_data + kTaaCbInvUnjitteredVPOffset);
+      float jx = 0.f, jy = 0.f;
+      bool jitter_ok = false;
+      if (gd.jitter_layout >= 0)
+      {
+         jitter_ok = ComputeJitterNDC(inv_j, inv_u, gd.jitter_layout == 1, w, h, jx, jy);
+      }
+      if (!jitter_ok)
+      {
+         for (int layout = 0; layout < 2 && !jitter_ok; ++layout)
+         {
+            if (ComputeJitterNDC(inv_j, inv_u, layout == 1, w, h, jx, jy))
+            {
+               jitter_ok = true;
+               if (jx != 0.f || jy != 0.f)
+                  gd.jitter_layout = layout; // lock it once a real jitter confirms it
+            }
+         }
+      }
+      if (!jitter_ok)
+      {
+         gd.frame_stats.jitter_misses++;
+         return DrawOrDispatchOverrideType::None;
+      }
+
+      // Looked up with "find": "operator[]" would insert on a miss, mutating a map Core reads concurrently
+      const auto copy_cs_it = device_data.native_compute_shaders.find(CompileTimeStringHash("SWS SR Output Copy CS"));
+      ID3D11ComputeShader* copy_cs = (copy_cs_it != device_data.native_compute_shaders.end()) ? copy_cs_it->second.get() : nullptr;
+      if (copy_cs == nullptr)
+         return DrawOrDispatchOverrideType::None;
+
+      // The native resolve first: it keeps the engine's history/velocity magnitude valid (seamless switch back to TAA)
+      (*original_draw_dispatch_func)();
+      // From here on we must return Replaced: the native dispatch already ran.
+
+      // SR output (rgba16f, DLAA: same size as the scene)
+      D3D11_TEXTURE2D_DESC output_desc = {};
+      if (device_data.sr_output_color)
+         device_data.sr_output_color->GetDesc(&output_desc);
+      const bool output_resized = output_desc.Width != w || output_desc.Height != h;
+      if (output_resized || !gd.sr_output_srv)
+      {
+         gd.sr_output_srv.reset();
+         device_data.sr_output_color.reset();
+         D3D11_TEXTURE2D_DESC desc = {};
+         desc.Width = w;
+         desc.Height = h;
+         desc.MipLevels = 1;
+         desc.ArraySize = 1;
+         desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+         desc.SampleDesc.Count = 1;
+         desc.Usage = D3D11_USAGE_DEFAULT;
+         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+         if (SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &device_data.sr_output_color)))
+            native_device->CreateShaderResourceView(device_data.sr_output_color.get(), nullptr, gd.sr_output_srv.put());
+         gd.sr_output_recreated = true;
+      }
+      if (!gd.sr_output_srv)
+      {
+         gd.frame_stats.sr_failures++;
+         return DrawOrDispatchOverrideType::Replaced;
+      }
+
+      const float rw = float(w), rh = float(h);
+      const SR::SettingsData settings_data = {
+         .output_width = w,
+         .output_height = h,
+         .render_width = w,
+         .render_height = h,
+         .hdr = true,            // scene color = linear HDR (the resolve log-encodes it itself)
+         .inverted_depth = true, // reverse-Z
+         .mvs_jittered = g_mv_jittered,
+         .mvs_x_scale = (g_mv_flip_x ? -1.f : 1.f) * 0.5f * rw,
+         .mvs_y_scale = (g_mv_flip_y ? 1.f : -1.f) * 0.5f * rh,
+         .auto_exposure = g_auto_exposure,
+         .render_preset = dlss_render_preset,
+      };
+      sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, settings_data);
+
+      const float jitter_px_x = (g_jitter_flip_x ? 1.f : -1.f) * jx * 0.5f * rw;
+      const float jitter_px_y = (g_jitter_flip_y ? 1.f : -1.f) * jy * 0.5f * rh;
+      gd.last_jitter_px_x = jitter_px_x;
+      gd.last_jitter_px_y = jitter_px_y;
+
+      const SR::SuperResolutionImpl::DrawData draw_data = {
+         .reset = device_data.force_reset_sr || output_resized,
+         .output_color = device_data.sr_output_color.get(),
+         .source_color = res_color.get(),
+         .motion_vectors = res_mvs.get(),
+         .depth_buffer = res_depth.get(),
+         .render_width = w,
+         .render_height = h,
+         .jitter_x = jitter_px_x,
+         .jitter_y = jitter_px_y,
+         .near_plane = 0.1f,
+         .far_plane = 100000.f,
+         .frame_index = cb_luma_global_settings.FrameIndex,
+      };
+
+      // NGX doesn't restore the state it touches
+      DrawStateStack<DrawStateStackType::FullGraphics> graphics_state;
+      DrawStateStack<DrawStateStackType::Compute> compute_state;
+      graphics_state.Cache(native_device_context, device_data.uav_max_count);
+      compute_state.Cache(native_device_context, device_data.uav_max_count);
+
+      const bool drawn = sr_implementations[device_data.sr_type]->Draw(sr_instance_data, native_device_context, draw_data);
+      if (drawn)
+      {
+         native_device_context->CSSetShader(copy_cs, nullptr, 0);
+         // UAV first, then SRV (an SRV whose resource is still UAV-bound gets silently NULLed). Clear the full UAV range:
+         // the SR backend may have left its output on any slot.
+         ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT] = {uav_resolved.get()};
+         native_device_context->CSSetUnorderedAccessViews(0, device_data.uav_max_count, uavs, nullptr);
+         ID3D11ShaderResourceView* srv = gd.sr_output_srv.get();
+         native_device_context->CSSetShaderResources(0, 1, &srv);
+         native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
+      }
+      compute_state.Restore(native_device_context);
+      graphics_state.Restore(native_device_context);
+
+      if (!drawn)
+      {
+         gd.frame_stats.sr_failures++;
+         return DrawOrDispatchOverrideType::Replaced; // the native result is already in u3
+      }
+      // DLSS draws nothing into a new output texture until its feature is created again after a draw (see the MEA module)
+      if (std::exchange(gd.sr_output_recreated, false))
+      {
+         SR::SettingsData recreate_settings = settings_data;
+         recreate_settings.mvs_jittered = !recreate_settings.mvs_jittered;
+         sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, recreate_settings);
+      }
+      gd.frame_stats.sr_draws++;
+      device_data.render_resolution = {rw, rh};
+      device_data.has_drawn_sr = true;
+      device_data.has_drawn_main_post_processing = true;
+      return DrawOrDispatchOverrideType::Replaced;
+   }
+
+   static void DrawSettingCheckbox(const char* label, const char* key, bool& value, bool default_value, const char* tooltip)
+   {
+      if (ImGui::Checkbox(label, &value))
+         reshade::set_config_value(nullptr, NAME, key, value);
+      if (tooltip && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("%s", tooltip);
+      DrawResetButton(value, default_value, key);
+   }
+
 public:
    void OnInit(bool async) override
    {
       luma_settings_cbuffer_index = 13;
       luma_data_cbuffer_index = 12;
+
+      native_shaders_definitions.emplace(CompileTimeStringHash("SWS SR Output Copy CS"),
+         ShaderDefinition{"Luma_SWS_CopyColor", reshade::api::pipeline_subobject_type::compute_shader});
+
+      reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
+      reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
+      reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
+      reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+   }
+
+   void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
+   {
+      device_data.game = new StarWarsSquadronsGameDeviceData;
+   }
+
+   DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
+   {
+      if (is_custom_pass || (stages & reshade::api::shader_stage::compute) == 0)
+         return DrawOrDispatchOverrideType::None;
+      const uint32_t compute_hash = original_shader_hashes.compute_shaders[0];
+      if (!IsTAAResolveHash(compute_hash))
+         return DrawOrDispatchOverrideType::None;
+
+      auto& gd = GetGameDeviceData(device_data);
+      device_data.taa_detected = true;
+      gd.frame_stats.taa_resolves++;
+      if (native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      {
+         gd.frame_stats.taa_deferred++;
+         return DrawOrDispatchOverrideType::None; // SR can't run on a deferred context: native TAA
+      }
+      return ReplaceTAAResolve(native_device, native_device_context, device_data, gd, original_draw_dispatch_func);
+   }
+
+   void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
+   {
+      auto& gd = GetGameDeviceData(device_data);
+      // The upscaler's history restarts after any frame it didn't draw (menus, loading, just enabled)
+      device_data.force_reset_sr = !device_data.has_drawn_sr;
+      device_data.has_drawn_sr = false;
+      gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
+      gd.last_frame_stats = gd.frame_stats;
+      gd.frame_stats = {};
+   }
+
+   void CleanExtraSRResources(DeviceData& device_data) override
+   {
+      GetGameDeviceData(device_data).sr_output_srv.reset();
+   }
+
+   void LoadConfigs() override
+   {
+      reshade::get_config_value(nullptr, NAME, "SWS_MVFlipX", g_mv_flip_x);
+      reshade::get_config_value(nullptr, NAME, "SWS_MVFlipY", g_mv_flip_y);
+      reshade::get_config_value(nullptr, NAME, "SWS_JitterFlipX", g_jitter_flip_x);
+      reshade::get_config_value(nullptr, NAME, "SWS_JitterFlipY", g_jitter_flip_y);
+      reshade::get_config_value(nullptr, NAME, "SWS_MVJittered", g_mv_jittered);
+      reshade::get_config_value(nullptr, NAME, "SWS_AutoExposure", g_auto_exposure);
+      reshade::get_config_value(nullptr, NAME, "SWS_DebugOverlay", g_debug_overlay);
+   }
+
+   void DrawImGuiSettings(DeviceData& device_data) override
+   {
+      auto& gd = GetGameDeviceData(device_data);
+      const auto& s = gd.last_frame_stats;
+
+      ImGui::NewLine();
+      ImGui::Text("%s", kModDisplayName);
+      const bool dlss_selected = device_data.sr_type == SR::Type::DLSS;
+      if (!device_data.taa_detected)
+         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: waiting for the game's TAA (set Anti-Aliasing to High/Low in the game options).");
+      else if (!dlss_selected)
+         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: native TAA (select DLSS in \"Super Resolution\" above).");
+      else if (s.sr_draws > 0)
+         ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active (DLAA %ux%u)", gd.last_taa_size.x, gd.last_taa_size.y);
+      else if (s.taa_size_mismatch > 0)
+         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: native TAA - set the in-game Resolution Scale to 100%% (upscaling comes in a later version).");
+      else
+         ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS selected but not running (see diagnostics).");
+
+      DrawSettingCheckbox("DLSS Auto Exposure", "SWS_AutoExposure", g_auto_exposure, true, "Let DLSS compute the exposure itself (recommended).");
+
+      if (ImGui::TreeNode("Diagnostics"))
+      {
+         ImGui::Text("TAA resolves/frame: %u (deferred %u, other size %u)", s.taa_resolves, s.taa_deferred, s.taa_size_mismatch);
+         ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
+         ImGui::Text("Constants: source %s, misses %u, jitter misses %u", gd.last_cb_source, s.cb_misses, s.jitter_misses);
+         ImGui::Text("Jitter (px): %+.4f, %+.4f  layout %d", gd.last_jitter_px_x, gd.last_jitter_px_y, gd.jitter_layout);
+         {
+            const std::shared_lock lock(g_taa_hashes_mutex);
+            ImGui::Text("TAA shader permutations seen: %zu", g_taa_hashes.size());
+         }
+         ImGui::TreePop();
+      }
+      if (ImGui::TreeNode("Calibration (advanced)"))
+      {
+         ImGui::TextWrapped("Only change these if DLSS shows ghosting, trails or a shaking image. Changes apply instantly.");
+         DrawSettingCheckbox("Flip motion vectors X", "SWS_MVFlipX", g_mv_flip_x, true, nullptr);
+         DrawSettingCheckbox("Flip motion vectors Y", "SWS_MVFlipY", g_mv_flip_y, true, nullptr);
+         DrawSettingCheckbox("Flip jitter X", "SWS_JitterFlipX", g_jitter_flip_x, false, nullptr);
+         DrawSettingCheckbox("Flip jitter Y", "SWS_JitterFlipY", g_jitter_flip_y, true, nullptr);
+         DrawSettingCheckbox("Motion vectors include jitter", "SWS_MVJittered", g_mv_jittered, false, nullptr);
+         ImGui::TreePop();
+      }
    }
 
    void PrintImGuiAbout() override
