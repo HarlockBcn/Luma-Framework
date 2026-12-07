@@ -99,6 +99,74 @@ namespace
       return g_taa_hashes.contains(hash);
    }
 
+   // ---- Frame logger (dev tool): every draw/dispatch of one frame with its shaders and bound resources ----
+   // 0 idle, 1 armed (starts at the next present), 2 logging this frame
+   std::atomic<int> g_frame_log_state = 0;
+   std::mutex g_frame_log_mutex;
+   std::string g_frame_log;
+   uint32_t g_frame_log_count = 0;
+   std::string g_frame_log_last_path;
+
+   std::string DescribeView(ID3D11View* view)
+   {
+      if (!view)
+         return {};
+      ComPtr<ID3D11Resource> resource;
+      view->GetResource(resource.put());
+      if (!resource)
+         return "?";
+      D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
+      resource->GetType(&dimension);
+      char text[96];
+      if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D)
+      {
+         ComPtr<ID3D11Texture2D> texture;
+         resource->QueryInterface(texture.put());
+         D3D11_TEXTURE2D_DESC desc;
+         texture->GetDesc(&desc);
+         snprintf(text, sizeof(text), "%ux%u/f%u%s", desc.Width, desc.Height, unsigned(desc.Format), desc.ArraySize > 1 ? "/arr" : "");
+      }
+      else if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D)
+      {
+         ComPtr<ID3D11Texture3D> texture;
+         resource->QueryInterface(texture.put());
+         D3D11_TEXTURE3D_DESC desc;
+         texture->GetDesc(&desc);
+         snprintf(text, sizeof(text), "%ux%ux%u/f%u", desc.Width, desc.Height, desc.Depth, unsigned(desc.Format));
+      }
+      else if (dimension == D3D11_RESOURCE_DIMENSION_BUFFER)
+      {
+         ComPtr<ID3D11Buffer> buffer;
+         resource->QueryInterface(buffer.put());
+         D3D11_BUFFER_DESC desc;
+         buffer->GetDesc(&desc);
+         snprintf(text, sizeof(text), "buf%u", desc.ByteWidth);
+      }
+      else
+      {
+         snprintf(text, sizeof(text), "dim%d", int(dimension));
+      }
+      return text;
+   }
+
+   template <typename View>
+   void AppendViews(std::string& line, const char* label, View* const* views, UINT count)
+   {
+      bool any = false;
+      for (UINT i = 0; i < count; ++i)
+      {
+         if (!views[i])
+            continue;
+         if (!any)
+         {
+            line += " | ";
+            line += label;
+            any = true;
+         }
+         line += " " + std::to_string(i) + "=" + DescribeView(views[i]);
+      }
+   }
+
    // ---- 4x4 matrix helpers (double precision: the jitter is a tiny delta between two large matrices) ----
    using Mat4 = std::array<double, 16>; // m[r * 4 + c], column vectors (v' = M * v)
 
@@ -665,6 +733,84 @@ class StarWarsSquadrons final : public Game
       return DrawOrDispatchOverrideType::Replaced;
    }
 
+   static void LogDrawOrDispatch(ID3D11DeviceContext* context, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& hashes)
+   {
+      const bool compute = (stages & reshade::api::shader_stage::compute) != 0;
+      std::string line;
+      char head[160];
+      if (compute)
+      {
+         snprintf(head, sizeof(head), "%s CS %08X%s", context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "I" : "D", hashes.compute_shaders[0],
+            IsTAAResolveHash(hashes.compute_shaders[0]) ? " [TAA]" : "");
+         line = head;
+         ID3D11UnorderedAccessView* uavs[8] = {};
+         context->CSGetUnorderedAccessViews(0, 8, uavs);
+         ID3D11ShaderResourceView* srvs[16] = {};
+         context->CSGetShaderResources(0, 16, srvs);
+         AppendViews(line, "UAV", uavs, 8);
+         AppendViews(line, "SRV", srvs, 16);
+         for (auto* v : uavs)
+            if (v) v->Release();
+         for (auto* v : srvs)
+            if (v) v->Release();
+      }
+      else
+      {
+         snprintf(head, sizeof(head), "%s VS %08X PS %08X", context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE ? "I" : "D", hashes.vertex_shaders[0], hashes.pixel_shaders[0]);
+         line = head;
+         ID3D11RenderTargetView* rtvs[8] = {};
+         ID3D11DepthStencilView* dsv = nullptr;
+         context->OMGetRenderTargets(8, rtvs, &dsv);
+         ID3D11ShaderResourceView* srvs[16] = {};
+         context->PSGetShaderResources(0, 16, srvs);
+         D3D11_VIEWPORT viewport = {};
+         UINT viewport_count = 1;
+         context->RSGetViewports(&viewport_count, &viewport);
+         char vp[48];
+         snprintf(vp, sizeof(vp), " | VP %.0fx%.0f", viewport.Width, viewport.Height);
+         line += vp;
+         AppendViews(line, "RT", rtvs, 8);
+         if (dsv)
+         {
+            line += " | DS " + DescribeView(dsv);
+            dsv->Release();
+         }
+         AppendViews(line, "SRV", srvs, 16);
+         for (auto* v : rtvs)
+            if (v) v->Release();
+         for (auto* v : srvs)
+            if (v) v->Release();
+      }
+      const std::lock_guard lock(g_frame_log_mutex);
+      g_frame_log += std::to_string(g_frame_log_count++) + " " + line + "\n";
+   }
+
+   static void UpdateFrameLog()
+   {
+      const int state = g_frame_log_state.load();
+      if (state == 1)
+      {
+         const std::lock_guard lock(g_frame_log_mutex);
+         g_frame_log.clear();
+         g_frame_log_count = 0;
+         g_frame_log_state = 2;
+      }
+      else if (state == 2)
+      {
+         g_frame_log_state = 0;
+         wchar_t exe_path[MAX_PATH] = {};
+         GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+         std::filesystem::path path = std::filesystem::path(exe_path).parent_path() / "SWS_FrameLog.txt";
+         const std::lock_guard lock(g_frame_log_mutex);
+         if (FILE* file = _wfopen(path.c_str(), L"wb"))
+         {
+            fwrite(g_frame_log.data(), 1, g_frame_log.size(), file);
+            fclose(file);
+            g_frame_log_last_path = path.string();
+         }
+      }
+   }
+
    static void DrawSettingCheckbox(const char* label, const char* key, bool& value, bool default_value, const char* tooltip)
    {
       if (ImGui::Checkbox(label, &value))
@@ -696,6 +842,9 @@ public:
 
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
+      if (!is_custom_pass && g_frame_log_state.load(std::memory_order_relaxed) == 2)
+         LogDrawOrDispatch(native_device_context, stages, original_shader_hashes);
+
       if (is_custom_pass || (stages & reshade::api::shader_stage::compute) == 0)
          return DrawOrDispatchOverrideType::None;
       const uint32_t compute_hash = original_shader_hashes.compute_shaders[0];
@@ -722,6 +871,7 @@ public:
       gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
       gd.last_frame_stats = gd.frame_stats;
       gd.frame_stats = {};
+      UpdateFrameLog();
 
       // Texture mip LOD bias, picked up by the game's (anisotropic) samplers as they are bound. Vanilla (0) without DLSS.
       const bool sr_drawing = gd.sr_active && gd.last_frame_stats.sr_draws > 0;
@@ -827,6 +977,15 @@ public:
          {
             const std::shared_lock lock(g_taa_hashes_mutex);
             ImGui::Text("TAA shader permutations seen: %zu", g_taa_hashes.size());
+         }
+         if (ImGui::Button("Log frame (dev)"))
+            g_frame_log_state = 1;
+         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Writes every draw/dispatch of the next frame (shaders, targets, inputs) to SWS_FrameLog.txt in the game folder.");
+         if (!g_frame_log_last_path.empty())
+         {
+            ImGui::SameLine();
+            ImGui::Text("Saved: %s", g_frame_log_last_path.c_str());
          }
          ImGui::TreePop();
       }
