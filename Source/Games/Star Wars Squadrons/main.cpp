@@ -836,6 +836,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       force_disable_display_composition = true;
       // Lets Core override the game's samplers (mip LOD bias while DLSS runs, see "SWS_LodBias"). Boot time only.
       enable_samplers_upgrade = true;
+      // Only material textures: shadow map (comparison) sampling must keep its original bias
+      upgrade_comparison_samplers = false;
 
       game = new StarWarsSquadrons();
    }
