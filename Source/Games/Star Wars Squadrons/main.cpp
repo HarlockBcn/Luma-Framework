@@ -58,6 +58,9 @@ namespace
    bool g_jitter_flip_y = true;  // jitter Y = +j.y * 0.5 * H
    bool g_mv_jittered = false;
    bool g_auto_exposure = true;
+   // RCAS on the DLSS output: the game's TAA sharpens its own output, DLSS doesn't
+   constexpr float kDefaultSharpness = 0.5f;
+   float g_sharpness = kDefaultSharpness;
    bool g_debug_overlay = false;
 
    // ---- TAA resolve detection ----
@@ -203,6 +206,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    // ---- SR ----
    bool sr_active = false;
    ComPtr<ID3D11ShaderResourceView> sr_output_srv;
+   ComPtr<ID3D11Buffer> copy_cb; // Luma_SWS_CopyColor's constants (sharpness)
+   float copy_cb_sharpness = -1.f;
    bool sr_output_recreated = false;
    int jitter_layout = -1; // -1 unknown, 0 column registers, 1 row registers
 
@@ -569,6 +574,21 @@ class StarWarsSquadrons final : public Game
          native_device_context->CSSetUnorderedAccessViews(0, device_data.uav_max_count, uavs, nullptr);
          ID3D11ShaderResourceView* srv = gd.sr_output_srv.get();
          native_device_context->CSSetShaderResources(0, 1, &srv);
+         // Sharpness constants, re-uploaded only when the setting changes
+         if (!gd.copy_cb)
+         {
+            const CD3D11_BUFFER_DESC cb_desc(16, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT);
+            native_device->CreateBuffer(&cb_desc, nullptr, gd.copy_cb.put());
+            gd.copy_cb_sharpness = -1.f;
+         }
+         if (gd.copy_cb && gd.copy_cb_sharpness != g_sharpness)
+         {
+            const float cb_values[4] = {std::clamp(g_sharpness, 0.f, 1.f), 0.f, 0.f, 0.f};
+            native_device_context->UpdateSubresource(gd.copy_cb.get(), 0, nullptr, cb_values, 0, 0);
+            gd.copy_cb_sharpness = g_sharpness;
+         }
+         ID3D11Buffer* cb = gd.copy_cb.get();
+         native_device_context->CSSetConstantBuffers(0, 1, &cb);
          native_device_context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
       }
       compute_state.Restore(native_device_context);
@@ -665,6 +685,8 @@ public:
       reshade::get_config_value(nullptr, NAME, "SWS_JitterFlipY", g_jitter_flip_y);
       reshade::get_config_value(nullptr, NAME, "SWS_MVJittered", g_mv_jittered);
       reshade::get_config_value(nullptr, NAME, "SWS_AutoExposure", g_auto_exposure);
+      reshade::get_config_value(nullptr, NAME, "SWS_Sharpness", g_sharpness);
+      g_sharpness = std::clamp(g_sharpness, 0.f, 1.f);
       reshade::get_config_value(nullptr, NAME, "SWS_DebugOverlay", g_debug_overlay);
    }
 
@@ -687,6 +709,12 @@ public:
       else
          ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS selected but not running (see diagnostics).");
 
+      ImGui::SliderFloat("Sharpness", &g_sharpness, 0.f, 1.f, "%.2f");
+      if (ImGui::IsItemDeactivatedAfterEdit())
+         reshade::set_config_value(nullptr, NAME, "SWS_Sharpness", g_sharpness);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("RCAS sharpening applied to the DLSS output.\nThe game's TAA sharpens its own image, DLSS doesn't: raise this to recover texture crispness.\n0 = off.");
+      DrawResetButton(g_sharpness, kDefaultSharpness, "SWS_Sharpness");
       DrawSettingCheckbox("DLSS Auto Exposure", "SWS_AutoExposure", g_auto_exposure, true, "Let DLSS compute the exposure itself (recommended).");
 
       if (ImGui::TreeNode("Diagnostics"))
