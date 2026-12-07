@@ -72,6 +72,8 @@ namespace
    constexpr float kDefaultLodBias = -1.0f;
    float g_lod_bias = kDefaultLodBias;
    bool g_debug_overlay = false;
+   // Dev: isolates the upscaling stages (0 normal, 1 DLSS only without the post-TAA draws, 2 the game's scene upsampled)
+   int g_upscale_debug_mode = 0;
 
    // ---- TAA resolve detection ----
    std::shared_mutex g_taa_hashes_mutex;
@@ -909,7 +911,7 @@ class StarWarsSquadrons final : public Game
       {
          DrawStateStack<DrawStateStackType::Compute> compute_state;
          compute_state.Cache(context, device_data.uav_max_count);
-         const float cb_values[4] = {std::clamp(g_sharpness, 0.f, kMaxSharpness), float(gd.render_size.x) / float(gd.render_texture_size.x), float(gd.render_size.y) / float(gd.render_texture_size.y), 0.f};
+         const float cb_values[4] = {std::clamp(g_sharpness, 0.f, kMaxSharpness), float(gd.render_size.x) / float(gd.render_texture_size.x), float(gd.render_size.y) / float(gd.render_texture_size.y), float(g_upscale_debug_mode)};
          if (!gd.compose_cb)
          {
             const CD3D11_BUFFER_DESC cb_desc(16, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT);
@@ -1296,6 +1298,9 @@ public:
          DrawSettingCheckbox("Flip jitter X", "SWS_JitterFlipX", g_jitter_flip_x, false, nullptr);
          DrawSettingCheckbox("Flip jitter Y", "SWS_JitterFlipY", g_jitter_flip_y, true, nullptr);
          DrawSettingCheckbox("Motion vectors include jitter", "SWS_MVJittered", g_mv_jittered, false, nullptr);
+         ImGui::Combo("Upscaling debug view", &g_upscale_debug_mode, "Normal\0DLSS only (no post-TAA draws)\0Game scene upsampled (no DLSS)\0\0");
+         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("Development: isolates the upscaling stages. Not saved.");
          ImGui::TreePop();
       }
    }

@@ -12,7 +12,7 @@ cbuffer SWSComposeConstants : register(b0)
 {
    float sharpness;  // 0 = off, 1 = standard RCAS maximum, up to 2 = stronger
    float2 uv_scale;  // the render area within the (padded) render textures: render size / texture size
-   float padding;
+   float debug_mode; // 0 normal, 1 DLSS only (no post-TAA draws), 2 the game's scene upsampled (no DLSS)
 };
 
 static const float kRcasLimit = 0.25 - (1.0 / 16.0); // FSR_RCAS_LIMIT
@@ -66,12 +66,21 @@ void main(uint2 dtid : SV_DispatchThreadID)
    if (dtid.x >= w || dtid.y >= h)
       return;
 
-   float3 color = SharpenedDLSS(int2(dtid), int2(w, h));
-
-   // Post-TAA draws (additive glows), upsampled
    const float2 uv = (float2(dtid) + 0.5) / float2(w, h) * uv_scale;
-   const float3 post_taa = scene_now.SampleLevel(linear_sampler, uv, 0).rgb - taa_output.SampleLevel(linear_sampler, uv, 0).rgb;
-   color += (post_taa == post_taa) ? post_taa : 0.0;
+   const float3 scene = scene_now.SampleLevel(linear_sampler, uv, 0).rgb;
+   float3 color;
+   [branch] if (debug_mode >= 1.5)
+   {
+      color = scene;
+   }
+   else
+   {
+      color = SharpenedDLSS(int2(dtid), int2(w, h));
+      // Post-TAA draws (additive glows), upsampled
+      const float3 post_taa = scene - taa_output.SampleLevel(linear_sampler, uv, 0).rgb;
+      if (debug_mode < 0.5)
+         color += (post_taa == post_taa) ? post_taa : 0.0;
+   }
 
    output[dtid] = float4(max(color, 0.0), 1.0);
 }
