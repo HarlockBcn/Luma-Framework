@@ -8,9 +8,11 @@ RWTexture2D<float4> dst : register(u0); // the game's resolve target
 [numthreads(8, 8, 1)]
 void main(uint2 dtid : SV_DispatchThreadID)
 {
-   uint w, h;
-   dst.GetDimensions(w, h);
-   if (dtid.x >= w || dtid.y >= h)
+   // The game's targets can be padded (larger than the resolve's real area): only the area DLSS produced is written
+   uint dst_w, dst_h, src_w, src_h;
+   dst.GetDimensions(dst_w, dst_h);
+   src.GetDimensions(src_w, src_h);
+   if (dtid.x >= min(dst_w, src_w) || dtid.y >= min(dst_h, src_h))
       return;
    // Negative or NaN values would poison the game's following passes (bloom/tonemap)
    float3 c = src.Load(int3(dtid, 0)).rgb;

@@ -221,7 +221,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    Stats last_frame_stats; // shown
    float last_jitter_px_x = 0.f;
    float last_jitter_px_y = 0.f;
-   uint2 last_taa_size = {0, 0};
+   uint2 last_taa_size = {0, 0};     // the resolve's real area (its constants)
+   uint2 last_texture_size = {0, 0}; // its (padded) textures
    const char* last_cb_source = "none";
 };
 
@@ -420,17 +421,9 @@ class StarWarsSquadrons final : public Game
          if (SUCCEEDED(res_resolved->QueryInterface(tex.put())))
             tex->GetDesc(&resolved_desc);
       }
-      const uint32_t w = color_desc.Width, h = color_desc.Height;
-      gd.last_taa_size = {w, h};
-      // Stage 1 is DLAA only: the main view resolves at the output size. Other views (smaller ones like holograms or render
-      // scale != 100%) keep the native TAA.
-      if (w == 0 || h == 0 || resolved_desc.Width != w || resolved_desc.Height != h || w != uint32_t(device_data.output_resolution.x) || h != uint32_t(device_data.output_resolution.y))
-      {
-         gd.frame_stats.taa_size_mismatch++;
-         return DrawOrDispatchOverrideType::None;
-      }
+      gd.last_texture_size = {color_desc.Width, color_desc.Height};
 
-      // This frame's jitter, from the resolve's own constants
+      // This frame's constants: the resolve's real size and its jitter
       uint8_t cb_data[kTaaCbSize];
       const char* cb_source = ReadTaaConstants(native_device_context, gd, cb_data);
       if (!cb_source)
@@ -442,9 +435,22 @@ class StarWarsSquadrons final : public Game
       uint32_t cb_width = 0, cb_height = 0;
       memcpy(&cb_width, cb_data + kTaaCbWidthOffset, 4);
       memcpy(&cb_height, cb_data + kTaaCbWidthOffset + 4, 4);
-      if (cb_width != w || cb_height != h)
+      gd.last_taa_size = {cb_width, cb_height};
+      // Frostbite pads its render targets (e.g. a 1009 px tall window renders into 1012 px tall textures): the resolve's real
+      // area is its constants' size, a sub-rectangle at the top left of the textures. Anything else is a stale/wrong buffer.
+      constexpr uint32_t kMaxPadding = 64;
+      if (cb_width == 0 || cb_height == 0 || cb_width > color_desc.Width || cb_height > color_desc.Height || color_desc.Width - cb_width > kMaxPadding ||
+          color_desc.Height - cb_height > kMaxPadding || resolved_desc.Width < cb_width || resolved_desc.Height < cb_height)
       {
-         gd.frame_stats.cb_misses++; // stale or wrong buffer: never feed DLSS a wrong jitter
+         gd.frame_stats.cb_misses++; // never feed DLSS a wrong jitter
+         return DrawOrDispatchOverrideType::None;
+      }
+      const uint32_t w = cb_width, h = cb_height;
+      // Stage 1 is DLAA only: the main view resolves at the output size. Other views (smaller ones like holograms or render
+      // scale != 100%) keep the native TAA.
+      if (w != uint32_t(device_data.output_resolution.x) || h != uint32_t(device_data.output_resolution.y))
+      {
+         gd.frame_stats.taa_size_mismatch++;
          return DrawOrDispatchOverrideType::None;
       }
       const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
@@ -686,7 +692,8 @@ public:
       if (ImGui::TreeNode("Diagnostics"))
       {
          ImGui::Text("TAA resolves/frame: %u (deferred %u, other size %u)", s.taa_resolves, s.taa_deferred, s.taa_size_mismatch);
-         ImGui::Text("TAA size: %ux%u, output size: %ux%u", gd.last_taa_size.x, gd.last_taa_size.y, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
+         ImGui::Text("TAA size: %ux%u (textures %ux%u), output size: %ux%u", gd.last_taa_size.x, gd.last_taa_size.y, gd.last_texture_size.x, gd.last_texture_size.y,
+            uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
          ImGui::Text("Constants: source %s, misses %u, jitter misses %u", gd.last_cb_source, s.cb_misses, s.jitter_misses);
          ImGui::Text("Jitter (px): %+.4f, %+.4f  layout %d", gd.last_jitter_px_x, gd.last_jitter_px_y, gd.jitter_layout);
