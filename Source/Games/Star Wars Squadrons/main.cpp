@@ -46,7 +46,17 @@ namespace
    // The game's final pass (scene + UI -> swapchain) in its "resample" SDR permutation, used when the render scale is below
    // 100%. Luma_SWS_FinalComposite.hlsl is a transcription of its 1:1 counterpart: other permutations (e.g. HDR output) keep
    // the native TAA until they are supported.
-   constexpr uint32_t kFinalResampleSDRHash = 0x1BA6FF72;
+   constexpr uint32_t kFinalResampleSDRHash = 0x1BA6FF72;   // 8 bit swapchain: saturate + sRGB encode
+   constexpr uint32_t kFinalResampleScRGBHash = 0x9D90C83C; // fp16 swapchain (e.g. a TV with Windows HDR/advanced color): linear x1.25
+   // Luma_SWS_FinalComposite.hlsl's "output_mode" for a final pass permutation, or -1 if it isn't replicated
+   int GetFinalPassOutputMode(uint32_t hash)
+   {
+      if (hash == kFinalResampleSDRHash)
+         return 0;
+      if (hash == kFinalResampleScRGBHash)
+         return 1;
+      return -1;
+   }
 
    // TAA resolve cb0 layout (see the file header)
    constexpr uint32_t kTaaCbSize = 320;
@@ -355,6 +365,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11RenderTargetView> upscaled_tonemap_rtv;
    ComPtr<ID3D11ShaderResourceView> upscaled_tonemap_srv;
    DXGI_FORMAT upscaled_tonemap_format = DXGI_FORMAT_UNKNOWN;
+   ComPtr<ID3D11Buffer> final_cb; // Luma_SWS_FinalComposite's output mode
+   int final_cb_mode = -1;
    ComPtr<ID3D11Buffer> compose_cb;
    float compose_cb_values[4] = {-1.f, -1.f, -1.f, -1.f};
    bool sr_output_recreated = false;
@@ -972,7 +984,8 @@ class StarWarsSquadrons final : public Game
       main_srv->GetResource(main_texture.put());
       if (main_texture.get() != gd.tonemap_target.get())
          return false;
-      if (compute_hash != kFinalResampleSDRHash)
+      const int output_mode = GetFinalPassOutputMode(compute_hash);
+      if (output_mode < 0)
       {
          // Not a permutation Luma replicates (e.g. HDR output): native TAA from now on
          gd.upscaling_unsupported = true;
@@ -987,6 +1000,23 @@ class StarWarsSquadrons final : public Game
       context->CSSetShader(final_cs, nullptr, 0);
       ID3D11ShaderResourceView* upscaled = gd.upscaled_tonemap_srv.get();
       context->CSSetShaderResources(0, 1, &upscaled);
+      // The permutation's output mode (b1; the game's constants stay on b0)
+      if (!gd.final_cb)
+      {
+         const CD3D11_BUFFER_DESC cb_desc(16, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT);
+         ComPtr<ID3D11Device> device;
+         context->GetDevice(device.put());
+         device->CreateBuffer(&cb_desc, nullptr, gd.final_cb.put());
+         gd.final_cb_mode = -1;
+      }
+      if (gd.final_cb && gd.final_cb_mode != output_mode)
+      {
+         const uint32_t cb_values[4] = {uint32_t(output_mode), 0, 0, 0};
+         context->UpdateSubresource(gd.final_cb.get(), 0, nullptr, cb_values, 0, 0);
+         gd.final_cb_mode = output_mode;
+      }
+      ID3D11Buffer* final_cb = gd.final_cb.get();
+      context->CSSetConstantBuffers(1, 1, &final_cb);
       (*original_dispatch)(); // the game's own dispatch size (64x1 thread groups over the output)
       compute_state.Restore(context);
       gd.final_upscaled = true;

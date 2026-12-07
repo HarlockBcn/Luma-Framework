@@ -3,7 +3,7 @@
 // With a render scale below 100% the game's final pass (a "resample" compute shader permutation) upsamples the render
 // resolution tonemapped scene with a separable 4-tap filter while compositing the UI. With DLSS the tonemapped scene is
 // already at the output resolution, so this replaces that dispatch with the game's own 1:1 permutation logic, transcribed
-// from its bytecode (SDR permutation): same constant buffer ("Constants"), same UI overlay, LUT and samplers as bound by
+// from its bytecode (SDR and scRGB output permutations): same constant buffer ("Constants"), same UI overlay, LUT and samplers as bound by
 // the game; only the scene input (t0) is Luma's output resolution tonemap. Feature toggles (UI distortion, chromostereopsis,
 // scanlines, color blindness filters, watermark) stay driven by the game's constants.
 Texture2D<float4> g_mainTexture : register(t0);       // Luma: output resolution tonemapped scene
@@ -30,6 +30,13 @@ cbuffer Constants : register(b0)
    // [7] x dynamicBranchFlags
    // [8] colorBlind: protanopia, deuteranopia, tritanopia, daltonize
    // [9] x accessibilityBrightness, y accessibilityContrast
+};
+
+// Luma: which permutation of the game's final pass this replaces (they only differ in their very last step)
+cbuffer SWSFinalConstants : register(b1)
+{
+   uint output_mode; // 0 = SDR swapchain (saturate + sRGB encode), 1 = scRGB swapchain (linear x1.25, unclamped)
+   uint3 padding;
 };
 
 float3 EncodeSRGB(float3 c)
@@ -140,8 +147,15 @@ void main(uint2 tid : SV_DispatchThreadID)
       color = DecodeSRGB(s * (1.0 - a) + a * rgb);
    }
 
-   color = saturate(color);
-   const float3 lo = color * 12.92;
-   const float3 hi = exp(log(color) * (1.0 / 2.4)) * 1.055 - 0.055;
-   g_output[tid] = float4((0.003131 >= color) ? lo : hi, 1.0);
+   [branch] if (output_mode == 1)
+   {
+      g_output[tid] = float4(color * 1.25, 1.0);
+   }
+   else
+   {
+      color = saturate(color);
+      const float3 lo = color * 12.92;
+      const float3 hi = exp(log(color) * (1.0 / 2.4)) * 1.055 - 0.055;
+      g_output[tid] = float4((0.003131 >= color) ? lo : hi, 1.0);
+   }
 }
