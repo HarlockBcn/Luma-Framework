@@ -677,7 +677,7 @@ public:
       else if (s.sr_draws > 0)
          ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active (DLAA %ux%u)", gd.last_taa_size.x, gd.last_taa_size.y);
       else if (s.taa_size_mismatch > 0)
-         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: native TAA - set the in-game Resolution Scale to 100%% (upscaling comes in a later version).");
+         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: native TAA - the game renders at %ux%u instead of %ux%u.\nDisable Dynamic Resolution and set Resolution Scale to 100%% in the game's video options.", gd.last_taa_size.x, gd.last_taa_size.y, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
       else
          ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS selected but not running (see diagnostics).");
 
@@ -686,6 +686,7 @@ public:
       if (ImGui::TreeNode("Diagnostics"))
       {
          ImGui::Text("TAA resolves/frame: %u (deferred %u, other size %u)", s.taa_resolves, s.taa_deferred, s.taa_size_mismatch);
+         ImGui::Text("TAA size: %ux%u, output size: %ux%u", gd.last_taa_size.x, gd.last_taa_size.y, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
          ImGui::Text("Constants: source %s, misses %u, jitter misses %u", gd.last_cb_source, s.cb_misses, s.jitter_misses);
          ImGui::Text("Jitter (px): %+.4f, %+.4f  layout %d", gd.last_jitter_px_x, gd.last_jitter_px_y, gd.jitter_layout);
