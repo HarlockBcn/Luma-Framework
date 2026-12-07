@@ -363,6 +363,7 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Texture2D> post_draws_copy;
    ComPtr<ID3D11ShaderResourceView> post_draws_copy_srv;
    uint32_t post_draws_count = 0; // this frame
+   D3D11_TEXTURE2D_DESC last_scene_desc = {}; // the TAA resolve target's description (diagnostics)
    ComPtr<ID3D11Texture2D> composed;        // DLSS + sharpening + post-TAA draws (output resolution, linear HDR)
    ComPtr<ID3D11ShaderResourceView> composed_srv;
    ComPtr<ID3D11UnorderedAccessView> composed_uav;
@@ -701,7 +702,9 @@ class StarWarsSquadrons final : public Game
             gd.frame_stats.sr_failures++;
             return DrawOrDispatchOverrideType::Replaced;
          }
-         native_device_context->CopyResource(gd.taa_copy.get(), res_resolved.get());
+         // Mip 0 only: CopyResource silently does nothing unless both textures match exactly (mips, array size...)
+         native_device_context->CopySubresourceRegion(gd.taa_copy.get(), 0, 0, 0, 0, res_resolved.get(), 0, nullptr);
+         gd.last_scene_desc = resolved_desc;
          // Same layout for the post-TAA draws snapshot
          D3D11_TEXTURE2D_DESC post_desc = {};
          if (gd.post_draws_copy)
@@ -1181,7 +1184,7 @@ public:
                if (target.get() == gd.scene_texture.get())
                {
                   (*original_draw_dispatch_func)();
-                  native_device_context->CopyResource(gd.post_draws_copy.get(), target.get());
+                  native_device_context->CopySubresourceRegion(gd.post_draws_copy.get(), 0, 0, 0, 0, target.get(), 0, nullptr);
                   gd.post_draws_count++;
                   gd.frame_stats.post_taa_draws++;
                   return DrawOrDispatchOverrideType::Replaced;
@@ -1318,6 +1321,8 @@ public:
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
          ImGui::Text("Texture mip LOD bias applied: %.2f", gd.last_mip_lod_bias);
          ImGui::Text("Upscaling/frame: DLSS %u, post-TAA draws %u, tonemap %u, final %u, incomplete %u", s.upscaled_draws, s.post_taa_draws, s.tonemaps_upscaled, s.finals_upscaled, s.upscale_incomplete);
+         ImGui::Text("Scene texture: %ux%u fmt %u mips %u array %u misc 0x%X bind 0x%X", gd.last_scene_desc.Width, gd.last_scene_desc.Height, unsigned(gd.last_scene_desc.Format), gd.last_scene_desc.MipLevels,
+            gd.last_scene_desc.ArraySize, gd.last_scene_desc.MiscFlags, gd.last_scene_desc.BindFlags);
          {
             // Distinct sub-pixel positions over the last frames (rounded to 1/1000 px)
             int unique = 0;
