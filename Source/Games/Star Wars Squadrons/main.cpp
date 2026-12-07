@@ -772,6 +772,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       swapchain_format_upgrade_type = TextureFormatUpgradesType::None;
       swapchain_upgrade_type = SwapchainUpgradeType::None;
       texture_format_upgrades_type = TextureFormatUpgradesType::None;
+      // Core's display composition (HDR encoding, gamma correction, UI composition) is meant for upgraded swapchains: on
+      // the game's 8 bit SDR one it would only alter the image (and asserts on the format)
+      force_disable_display_composition = true;
 
       game = new StarWarsSquadrons();
    }
