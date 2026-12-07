@@ -11,7 +11,7 @@ RWTexture2D<float4> dst : register(u0); // the game's resolve target (can be pad
 
 cbuffer SWSCopyConstants : register(b0)
 {
-   float sharpness; // 0 = plain copy, 1 = maximum RCAS strength
+   float sharpness; // 0 = plain copy, 1 = standard RCAS maximum, up to 2 = past the RCAS limit
    float3 padding;
 };
 
@@ -62,7 +62,9 @@ void main(uint2 dtid : SV_DispatchThreadID)
       const float3 hit_min = mn / max(4.0 * mx, 1e-5);
       const float3 hit_max = (1.0 - mx) / min(4.0 * mn - 4.0, -1e-5);
       const float3 lobe_rgb = max(-hit_min, hit_max);
-      float lobe = max(-kRcasLimit, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * saturate(sharpness);
+      float lobe = max(-kRcasLimit, min(max(lobe_rgb.r, max(lobe_rgb.g, lobe_rgb.b)), 0.0)) * clamp(sharpness, 0.0, 2.0);
+      // Past sharpness 1 the lobe can exceed RCAS' limit: keep "4 * lobe + 1" well above 0 (at -0.25 it divides by zero)
+      lobe = max(lobe, -0.22);
       e = saturate((lobe * (b + d + f + h) + e) / (4.0 * lobe + 1.0));
       dst[dtid] = float4(InverseTonemap(e), 1.0);
    }

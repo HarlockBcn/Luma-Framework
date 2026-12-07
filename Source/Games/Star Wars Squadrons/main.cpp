@@ -59,7 +59,8 @@ namespace
    bool g_mv_jittered = false;
    bool g_auto_exposure = true;
    // RCAS on the DLSS output: the game's TAA sharpens its own output, DLSS doesn't
-   constexpr float kDefaultSharpness = 0.5f;
+   constexpr float kDefaultSharpness = 1.0f;
+   constexpr float kMaxSharpness = 2.0f; // above 1 RCAS goes past its usual limit (its local min/max limiter still applies)
    float g_sharpness = kDefaultSharpness;
    bool g_debug_overlay = false;
 
@@ -451,9 +452,12 @@ class StarWarsSquadrons final : public Game
          return DrawOrDispatchOverrideType::None;
       }
       const uint32_t w = cb_width, h = cb_height;
-      // Stage 1 is DLAA only: the main view resolves at the output size. Other views (smaller ones like holograms or render
-      // scale != 100%) keep the native TAA.
-      if (w != uint32_t(device_data.output_resolution.x) || h != uint32_t(device_data.output_resolution.y))
+      // Stage 1 is DLAA only (DLSS outputs at the resolve's own size, whatever the game does with it afterwards). Only the
+      // main view is replaced: it renders at about the output size, though not always exactly (a maximized window renders
+      // at 1920x1012 and presents at 1920x1009). Other views (smaller ones like holograms, or render scale != 100%) keep
+      // the native TAA.
+      constexpr int kMainViewTolerance = 64;
+      if (std::abs(int(w) - int(device_data.output_resolution.x)) > kMainViewTolerance || std::abs(int(h) - int(device_data.output_resolution.y)) > kMainViewTolerance)
       {
          gd.frame_stats.taa_size_mismatch++;
          return DrawOrDispatchOverrideType::None;
@@ -583,7 +587,7 @@ class StarWarsSquadrons final : public Game
          }
          if (gd.copy_cb && gd.copy_cb_sharpness != g_sharpness)
          {
-            const float cb_values[4] = {std::clamp(g_sharpness, 0.f, 1.f), 0.f, 0.f, 0.f};
+            const float cb_values[4] = {std::clamp(g_sharpness, 0.f, kMaxSharpness), 0.f, 0.f, 0.f};
             native_device_context->UpdateSubresource(gd.copy_cb.get(), 0, nullptr, cb_values, 0, 0);
             gd.copy_cb_sharpness = g_sharpness;
          }
@@ -686,7 +690,7 @@ public:
       reshade::get_config_value(nullptr, NAME, "SWS_MVJittered", g_mv_jittered);
       reshade::get_config_value(nullptr, NAME, "SWS_AutoExposure", g_auto_exposure);
       reshade::get_config_value(nullptr, NAME, "SWS_Sharpness", g_sharpness);
-      g_sharpness = std::clamp(g_sharpness, 0.f, 1.f);
+      g_sharpness = std::clamp(g_sharpness, 0.f, kMaxSharpness);
       reshade::get_config_value(nullptr, NAME, "SWS_DebugOverlay", g_debug_overlay);
    }
 
@@ -709,11 +713,11 @@ public:
       else
          ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS selected but not running (see diagnostics).");
 
-      ImGui::SliderFloat("Sharpness", &g_sharpness, 0.f, 1.f, "%.2f");
+      ImGui::SliderFloat("Sharpness", &g_sharpness, 0.f, kMaxSharpness, "%.2f");
       if (ImGui::IsItemDeactivatedAfterEdit())
          reshade::set_config_value(nullptr, NAME, "SWS_Sharpness", g_sharpness);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-         ImGui::SetTooltip("RCAS sharpening applied to the DLSS output.\nThe game's TAA sharpens its own image, DLSS doesn't: raise this to recover texture crispness.\n0 = off.");
+         ImGui::SetTooltip("RCAS sharpening applied to the DLSS output.\nThe game's TAA sharpens its own image, DLSS doesn't: raise this to recover texture crispness.\n0 = off, 1 = standard RCAS maximum, up to 2 = extra strong.");
       DrawResetButton(g_sharpness, kDefaultSharpness, "SWS_Sharpness");
       DrawSettingCheckbox("DLSS Auto Exposure", "SWS_AutoExposure", g_auto_exposure, true, "Let DLSS compute the exposure itself (recommended).");
 
