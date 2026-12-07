@@ -48,10 +48,11 @@ namespace
    // the native TAA until they are supported.
    constexpr uint32_t kFinalResampleSDRHash = 0x1BA6FF72;   // 8 bit swapchain: saturate + sRGB encode
    constexpr uint32_t kFinalResampleScRGBHash = 0x9D90C83C; // fp16 swapchain (e.g. a TV with Windows HDR/advanced color): linear x1.25
+   constexpr uint32_t kFinal1to1SDRHash = 0x852A74B4;       // render scale exactly 100% (e.g. supersampling 1.5x with Quality)
    // Luma_SWS_FinalComposite.hlsl's "output_mode" for a final pass permutation, or -1 if it isn't replicated
    int GetFinalPassOutputMode(uint32_t hash)
    {
-      if (hash == kFinalResampleSDRHash)
+      if (hash == kFinalResampleSDRHash || hash == kFinal1to1SDRHash)
          return 0;
       if (hash == kFinalResampleScRGBHash)
          return 1;
@@ -82,6 +83,11 @@ namespace
    constexpr float kDefaultLodBias = -1.0f;
    float g_lod_bias = kDefaultLodBias;
    bool g_debug_overlay = false;
+   // Supersampling: DLSS outputs at display x this factor, the final pass downsamples to the display. The quality mode's
+   // ratio comes from the game's own render scale (the configurator sets it to factor x ratio).
+   constexpr float kMaxSuperSampling = 3.0f;
+   float g_super_sampling = 1.0f;
+   float RoundSuperSampling(float value) { return std::round(std::clamp(value, 1.0f, kMaxSuperSampling) * 10.0f) / 10.0f; }
    // Dev: isolates the upscaling stages (0 normal, 1 DLSS only without the post-TAA draws, 2 the game's scene upsampled)
    int g_upscale_debug_mode = 0;
 
@@ -347,6 +353,9 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    // ---- Upscaling (render scale < 100%) ----
    // This frame: DLSS produced an output resolution image, the tonemap and the final pass still have to pick it up
    bool upscaling_frame = false;
+   // This frame: DLAA ran in place at a render size above the display (supersampling): the final pass downsamples the
+   // game's own tonemap target
+   bool downsample_frame = false;
    bool tonemap_upscaled = false;
    bool final_upscaled = false;
    bool upscaling_unsupported = false; // latched: the game's final pass is a permutation Luma doesn't replicate
@@ -371,8 +380,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11RenderTargetView> upscaled_tonemap_rtv;
    ComPtr<ID3D11ShaderResourceView> upscaled_tonemap_srv;
    DXGI_FORMAT upscaled_tonemap_format = DXGI_FORMAT_UNKNOWN;
-   ComPtr<ID3D11Buffer> final_cb; // Luma_SWS_FinalComposite's output mode
-   int final_cb_mode = -1;
+   ComPtr<ID3D11Buffer> final_cb; // Luma_SWS_FinalComposite's constants
+   uint32_t final_cb_values[4] = {~0u, ~0u, ~0u, ~0u};
    ComPtr<ID3D11Buffer> compose_cb;
    float compose_cb_values[4] = {-1.f, -1.f, -1.f, -1.f};
    bool sr_output_recreated = false;
@@ -392,6 +401,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       uint32_t upscaled_draws = 0;
       uint32_t tonemaps_upscaled = 0;
       uint32_t finals_upscaled = 0;
+      uint32_t downsampled_draws = 0;
+      uint32_t finals_downsampled = 0;
       uint32_t upscale_incomplete = 0;
       uint32_t post_taa_draws = 0;
    };
@@ -403,6 +414,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    uint2 last_texture_size = {0, 0}; // its (padded) textures
    const char* last_cb_source = "none";
    float last_mip_lod_bias = 0.f;
+   uint2 last_dlss_output_size = {0, 0}; // DLSS's output size, last frame it ran
+   uint32_t unknown_downsample_final_hash = 0;
    // The last frames' jitter (in pixels), to show how many distinct sub-pixel positions the game cycles through
    static constexpr int kJitterHistory = 64;
    float jitter_history_x[kJitterHistory] = {};
@@ -631,19 +644,26 @@ class StarWarsSquadrons final : public Game
          return DrawOrDispatchOverrideType::None;
       }
       const uint32_t w = cb_width, h = cb_height;
-      // Only the main view is replaced:
-      // - DLAA: it renders at about the output size, though not always exactly (a maximized window renders at 1920x1012 and
-      //   presents at 1920x1009). DLSS outputs at the resolve's own size, whatever the game does with it afterwards.
-      // - Upscaling: the game's render scale is below 100% (same aspect ratio, at least 25%). DLSS outputs at the output size,
-      //   and the game's tonemap and final pass are redirected to that image (see "TryUpscaleTonemap" / "TryUpscaleFinal").
+      // Only the main view is replaced. DLSS's target is the display size x the supersampling factor:
+      // - In place (DLAA): the game renders at about the target, or above it. Not always exactly (a maximized window renders
+      //   at 1920x1012 and presents at 1920x1009). DLSS outputs at the resolve's own size into the game's target; above the
+      //   display the final pass downsamples the game's tonemap (see "TryReplaceFinal").
+      // - Upscaling: the game renders below the target (same aspect ratio, at least 25% of it). DLSS outputs at the target,
+      //   and the game's tonemap and final pass are redirected to that image (see "TryUpscaleTonemap" / "TryReplaceFinal").
       // Other views (smaller ones like holograms) keep the native TAA.
-      const uint32_t out_w = uint32_t(device_data.output_resolution.x), out_h = uint32_t(device_data.output_resolution.y);
+      const uint32_t display_w = uint32_t(device_data.output_resolution.x), display_h = uint32_t(device_data.output_resolution.y);
+      const float ss = RoundSuperSampling(g_super_sampling);
+      const uint32_t out_w = (std::max)(uint32_t(std::lround(display_w * ss)), 1u), out_h = (std::max)(uint32_t(std::lround(display_h * ss)), 1u);
       constexpr int kMainViewTolerance = 64;
-      const bool native_size = std::abs(int(w) - int(out_w)) <= kMainViewTolerance && std::abs(int(h) - int(out_h)) <= kMainViewTolerance;
-      const float out_aspect = float(out_w) / float((std::max)(out_h, 1u));
-      const bool upscale_size = !native_size && w < out_w && h < out_h && w * 4 >= out_w && h * 4 >= out_h &&
-                                std::fabs(float(w) / float(h) - out_aspect) < 0.03f * out_aspect;
-      if (!native_size && !upscale_size)
+      const float out_aspect = float(display_w) / float((std::max)(display_h, 1u));
+      const bool main_aspect = std::fabs(float(w) / float(h) - out_aspect) < 0.03f * out_aspect;
+      const bool near_target = std::abs(int(w) - int(out_w)) <= kMainViewTolerance && std::abs(int(h) - int(out_h)) <= kMainViewTolerance;
+      const bool near_display = std::abs(int(w) - int(display_w)) <= kMainViewTolerance && std::abs(int(h) - int(display_h)) <= kMainViewTolerance;
+      // Above the target (supersampling lowered live below the game's render scale): DLAA at the game's size, downsampled
+      const bool above_target = main_aspect && w >= out_w && h >= out_h && w <= display_w * 4 && h <= display_h * 4;
+      const bool in_place = near_target || above_target || (ss <= 1.0f && near_display);
+      const bool upscale_size = !in_place && main_aspect && w < out_w && h < out_h && w * 4 >= out_w && h * 4 >= out_h;
+      if (!in_place && !upscale_size)
       {
          gd.frame_stats.taa_size_mismatch++;
          return DrawOrDispatchOverrideType::None;
@@ -651,6 +671,8 @@ class StarWarsSquadrons final : public Game
       if (upscale_size && gd.upscaling_unsupported)
          return DrawOrDispatchOverrideType::None;
       const bool upscaling = upscale_size;
+      // In place above the display (by more than the padding): the final pass has to downsample
+      const bool downsampling = !upscaling && (w > display_w + kMainViewTolerance || h > display_h + kMainViewTolerance);
       const uint32_t ow = upscaling ? out_w : w, oh = upscaling ? out_h : h;
       const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
       const float* inv_u = reinterpret_cast<const float*>(cb_data + kTaaCbInvUnjitteredVPOffset);
@@ -850,6 +872,18 @@ class StarWarsSquadrons final : public Game
          gd.render_texture_size = {resolved_desc.Width, resolved_desc.Height};
          gd.upscale_output_size = {ow, oh};
       }
+      else if (downsampling && FindNativeCS(device_data, CompileTimeStringHash("SWS Final Composite CS")) != nullptr)
+      {
+         // The game's tonemap (render size) is found later this frame, then its final pass downsamples it
+         gd.frame_stats.downsampled_draws++;
+         gd.downsample_frame = true;
+         gd.tonemap_upscaled = false;
+         gd.final_upscaled = false;
+         gd.scene_texture = res_resolved;
+         gd.render_size = {w, h};
+         gd.render_texture_size = {resolved_desc.Width, resolved_desc.Height};
+      }
+      gd.last_dlss_output_size = {ow, oh};
       device_data.render_resolution = {rw, rh};
       device_data.has_drawn_sr = true;
       device_data.has_drawn_main_post_processing = true;
@@ -897,13 +931,9 @@ class StarWarsSquadrons final : public Game
       return ok;
    }
 
-   // The game's tonemap (the draw that reads the TAA resolve target and writes a render resolution 10 bit target) is re-run at
-   // the output resolution on the DLSS image. Its scene and bloom are sampled with normalized UVs, so only the input, the
-   // target and the viewport change. The native draw runs too: its target identifies the final pass.
-   static bool TryUpscaleTonemap(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
+   // The game's tonemap: the draw that reads this frame's TAA resolve target and writes a render size 10 bit target
+   static bool IsTonemapDraw(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd, ComPtr<ID3D11Resource>& target, D3D11_RENDER_TARGET_VIEW_DESC& rtv_desc)
    {
-      if (original_draw == nullptr || !*original_draw)
-         return false;
       ComPtr<ID3D11ShaderResourceView> scene_srv;
       context->PSGetShaderResources(0, 1, scene_srv.put());
       if (!scene_srv)
@@ -916,9 +946,8 @@ class StarWarsSquadrons final : public Game
       context->OMGetRenderTargets(1, rtv.put(), nullptr);
       if (!rtv)
          return false;
-      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
       rtv->GetDesc(&rtv_desc);
-      ComPtr<ID3D11Resource> target;
+      target.reset();
       rtv->GetResource(target.put());
       ComPtr<ID3D11Texture2D> target_texture;
       if (FAILED(target->QueryInterface(target_texture.put())))
@@ -928,6 +957,30 @@ class StarWarsSquadrons final : public Game
       if (target_desc.Width != gd.render_texture_size.x || target_desc.Height != gd.render_texture_size.y)
          return false;
       if (rtv_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM && rtv_desc.Format != DXGI_FORMAT_R10G10B10A2_TYPELESS && target_desc.Format != DXGI_FORMAT_R10G10B10A2_TYPELESS && target_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
+         return false;
+      return true;
+   }
+
+   // Supersampling in place: only remembers the game's tonemap target (the final pass downsamples it)
+   static void TrackTonemap(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd)
+   {
+      ComPtr<ID3D11Resource> target;
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      if (!IsTonemapDraw(context, gd, target, rtv_desc))
+         return;
+      gd.tonemap_target = target;
+      gd.tonemap_upscaled = true;
+   }
+
+   // The game's tonemap is re-run at DLSS's output size on the DLSS image. Its scene and bloom are sampled with normalized
+   // UVs, so only the input, the target and the viewport change. The native draw runs too: its target identifies the final pass.
+   static bool TryUpscaleTonemap(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
+   {
+      if (original_draw == nullptr || !*original_draw)
+         return false;
+      ComPtr<ID3D11Resource> target;
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      if (!IsTonemapDraw(context, gd, target, rtv_desc))
          return false;
       ID3D11ComputeShader* compose_cs = FindNativeCS(device_data, CompileTimeStringHash("SWS Compose Upscaled CS"));
       if (!compose_cs || !gd.sr_output_srv || !gd.taa_copy_srv)
@@ -995,9 +1048,11 @@ class StarWarsSquadrons final : public Game
       return true;
    }
 
-   // The game's final pass (scene + UI -> swapchain) reading the render resolution tonemap is replaced by Luma's 1:1 version
-   // (Luma_SWS_FinalComposite.hlsl) reading the output resolution one, with all the game's other bindings and constants.
-   static bool TryUpscaleFinal(ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, uint32_t compute_hash, std::function<void()>* original_dispatch)
+   // The game's final pass (scene + UI -> swapchain) is replaced by Luma's version (Luma_SWS_FinalComposite.hlsl), with all
+   // the game's other bindings and constants:
+   // - upscaling: it reads DLSS's output size tonemap (downsampled when supersampling, else loaded 1:1);
+   // - supersampling in place: it downsamples the game's own (render size) tonemap.
+   static bool TryReplaceFinal(ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, uint32_t compute_hash, std::function<void()>* original_dispatch)
    {
       if (original_dispatch == nullptr || !*original_dispatch)
          return false;
@@ -1009,43 +1064,62 @@ class StarWarsSquadrons final : public Game
       main_srv->GetResource(main_texture.put());
       if (main_texture.get() != gd.tonemap_target.get())
          return false;
+      const bool upscaled = gd.upscaling_frame;
       const int output_mode = GetFinalPassOutputMode(compute_hash);
       if (output_mode < 0)
       {
-         // Not a permutation Luma replicates (e.g. HDR output): native TAA from now on
-         gd.upscaling_unsupported = true;
-         gd.unsupported_final_hash = compute_hash;
+         if (upscaled)
+         {
+            // Not a permutation Luma replicates (e.g. HDR output): native TAA from now on
+            gd.upscaling_unsupported = true;
+            gd.unsupported_final_hash = compute_hash;
+         }
+         else
+         {
+            gd.unknown_downsample_final_hash = compute_hash; // the game downsamples itself
+         }
+         gd.final_upscaled = true; // done with this frame
          return false;
       }
       ID3D11ComputeShader* final_cs = FindNativeCS(device_data, CompileTimeStringHash("SWS Final Composite CS"));
-      if (!final_cs || !gd.upscaled_tonemap_srv)
+      if (!final_cs || (upscaled && !gd.upscaled_tonemap_srv))
          return false;
+      const uint2 source_size = upscaled ? gd.upscale_output_size : gd.render_size;
+      const uint32_t display_w = uint32_t(device_data.output_resolution.x), display_h = uint32_t(device_data.output_resolution.y);
+      const bool resample = source_size.x != display_w || source_size.y != display_h;
+
       DrawStateStack<DrawStateStackType::Compute> compute_state;
       compute_state.Cache(context, device_data.uav_max_count);
       context->CSSetShader(final_cs, nullptr, 0);
-      ID3D11ShaderResourceView* upscaled = gd.upscaled_tonemap_srv.get();
-      context->CSSetShaderResources(0, 1, &upscaled);
-      // The permutation's output mode (b1; the game's constants stay on b0)
+      if (upscaled)
+      {
+         ID3D11ShaderResourceView* upscaled_srv = gd.upscaled_tonemap_srv.get();
+         context->CSSetShaderResources(0, 1, &upscaled_srv);
+      }
+      // b1: output mode, resample, source area (the game's constants stay on b0)
       if (!gd.final_cb)
       {
          const CD3D11_BUFFER_DESC cb_desc(16, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT);
          ComPtr<ID3D11Device> device;
          context->GetDevice(device.put());
          device->CreateBuffer(&cb_desc, nullptr, gd.final_cb.put());
-         gd.final_cb_mode = -1;
+         memset(gd.final_cb_values, 0xFF, sizeof(gd.final_cb_values));
       }
-      if (gd.final_cb && gd.final_cb_mode != output_mode)
+      const uint32_t cb_values[4] = {uint32_t(output_mode), resample ? 1u : 0u, source_size.x, source_size.y};
+      if (gd.final_cb && memcmp(cb_values, gd.final_cb_values, sizeof(cb_values)) != 0)
       {
-         const uint32_t cb_values[4] = {uint32_t(output_mode), 0, 0, 0};
          context->UpdateSubresource(gd.final_cb.get(), 0, nullptr, cb_values, 0, 0);
-         gd.final_cb_mode = output_mode;
+         memcpy(gd.final_cb_values, cb_values, sizeof(cb_values));
       }
       ID3D11Buffer* final_cb = gd.final_cb.get();
       context->CSSetConstantBuffers(1, 1, &final_cb);
       (*original_dispatch)(); // the game's own dispatch size (64x1 thread groups over the output)
       compute_state.Restore(context);
       gd.final_upscaled = true;
-      gd.frame_stats.finals_upscaled++;
+      if (upscaled)
+         gd.frame_stats.finals_upscaled++;
+      else
+         gd.frame_stats.finals_downsampled++;
       return true;
    }
 
@@ -1198,7 +1272,18 @@ public:
          }
          else if ((stages & reshade::api::shader_stage::compute) != 0 && gd.tonemap_upscaled && !gd.final_upscaled)
          {
-            if (TryUpscaleFinal(native_device_context, device_data, gd, original_shader_hashes.compute_shaders[0], original_draw_dispatch_func))
+            if (TryReplaceFinal(native_device_context, device_data, gd, original_shader_hashes.compute_shaders[0], original_draw_dispatch_func))
+               return DrawOrDispatchOverrideType::Replaced;
+         }
+      }
+      // Supersampling in place: find the game's tonemap target, then downsample it in the final pass
+      else if (gd.downsample_frame && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      {
+         if ((stages & reshade::api::shader_stage::pixel) != 0 && !gd.tonemap_upscaled)
+            TrackTonemap(native_device_context, gd);
+         else if ((stages & reshade::api::shader_stage::compute) != 0 && gd.tonemap_upscaled && !gd.final_upscaled)
+         {
+            if (TryReplaceFinal(native_device_context, device_data, gd, original_shader_hashes.compute_shaders[0], original_draw_dispatch_func))
                return DrawOrDispatchOverrideType::Replaced;
          }
       }
@@ -1226,9 +1311,10 @@ public:
       device_data.force_reset_sr = !device_data.has_drawn_sr;
       device_data.has_drawn_sr = false;
       gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
-      if (gd.upscaling_frame && !gd.final_upscaled)
+      if ((gd.upscaling_frame || gd.downsample_frame) && !gd.final_upscaled)
          gd.frame_stats.upscale_incomplete++;
       gd.upscaling_frame = false;
+      gd.downsample_frame = false;
       gd.tonemap_upscaled = false;
       gd.final_upscaled = false;
       gd.scene_texture.reset();
@@ -1240,7 +1326,8 @@ public:
       // Texture mip LOD bias, picked up by the game's (anisotropic) samplers as they are bound. Vanilla (0) without DLSS.
       const bool sr_drawing = gd.sr_active && gd.last_frame_stats.sr_draws > 0;
       const float render_height = (std::max)(device_data.render_resolution.y, 1.f);
-      const float output_height = (std::max)(device_data.output_resolution.y, 1.f);
+      // DLSS's output, not the display: with supersampling it is larger
+      const float output_height = (std::max)(float(gd.last_dlss_output_size.y), 1.f);
       const float mip_lod_bias = sr_drawing ? (std::log2(render_height / (std::max)(render_height, output_height)) + g_lod_bias) : 0.f;
       gd.last_mip_lod_bias = mip_lod_bias;
       if (!custom_texture_mip_lod_bias_offset && device_data.texture_mip_lod_bias_offset != mip_lod_bias)
@@ -1268,6 +1355,8 @@ public:
       g_lod_bias = std::clamp(g_lod_bias, -2.f, 0.f);
       g_sharpness = std::clamp(g_sharpness, 0.f, kMaxSharpness);
       reshade::get_config_value(nullptr, NAME, "SWS_DebugOverlay", g_debug_overlay);
+      reshade::get_config_value(nullptr, NAME, "SWS_SuperSampling", g_super_sampling);
+      g_super_sampling = RoundSuperSampling(g_super_sampling);
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -1288,16 +1377,36 @@ public:
       {
          const float ratio = float(gd.render_size.x) / float((std::max)(gd.upscale_output_size.x, 1u));
          const char* mode = (ratio >= 0.95f) ? "DLAA" : (std::fabs(ratio - 0.667f) < 0.03f) ? "Quality" : (std::fabs(ratio - 0.58f) < 0.03f) ? "Balanced" : (std::fabs(ratio - 0.5f) < 0.03f) ? "Performance" : (std::fabs(ratio - 0.333f) < 0.03f) ? "Ultra Performance" : "Custom";
-         ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active (%s %.0f%%: %ux%u -> %ux%u)", mode, ratio * 100.f, gd.render_size.x, gd.render_size.y, gd.upscale_output_size.x, gd.upscale_output_size.y);
+         const uint32_t display_w = uint32_t(device_data.output_resolution.x), display_h = uint32_t(device_data.output_resolution.y);
+         if (gd.upscale_output_size.x != display_w || gd.upscale_output_size.y != display_h)
+            ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active (%s %.0f%%: %ux%u -> %ux%u, supersampled to %ux%u)", mode, ratio * 100.f, gd.render_size.x, gd.render_size.y, gd.upscale_output_size.x,
+               gd.upscale_output_size.y, display_w, display_h);
+         else
+            ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active (%s %.0f%%: %ux%u -> %ux%u)", mode, ratio * 100.f, gd.render_size.x, gd.render_size.y, gd.upscale_output_size.x, gd.upscale_output_size.y);
       }
+      else if (s.downsampled_draws > 0 && s.finals_downsampled > 0)
+         ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active (DLAA %ux%u, supersampled to %ux%u)", gd.render_size.x, gd.render_size.y, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
       else if (s.upscaled_draws > 0)
          ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS upscaling incomplete (tonemap %u, final %u) - see diagnostics.", s.tonemaps_upscaled, s.finals_upscaled);
       else if (s.sr_draws > 0)
          ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active (DLAA %ux%u)", gd.last_taa_size.x, gd.last_taa_size.y);
       else if (s.taa_size_mismatch > 0)
-         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: native TAA - unsupported render size %ux%u for an output of %ux%u.\nDisable Dynamic Resolution; use a Resolution Scale between 25%% and 100%%.", gd.last_taa_size.x, gd.last_taa_size.y, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
+         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: native TAA - unsupported render size %ux%u for a display of %ux%u.\nDisable Dynamic Resolution; set the game's Resolution Scale with the configurator.", gd.last_taa_size.x, gd.last_taa_size.y, uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
       else
          ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS selected but not running (see diagnostics).");
+
+      if (ImGui::SliderFloat("Supersampling", &g_super_sampling, 1.f, kMaxSuperSampling, "%.1fx"))
+         g_super_sampling = RoundSuperSampling(g_super_sampling);
+      if (ImGui::IsItemDeactivatedAfterEdit())
+         reshade::set_config_value(nullptr, NAME, "SWS_SuperSampling", g_super_sampling);
+      if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+         ImGui::SetTooltip("DLSS outputs at the display resolution x this factor, then the image is downsampled to the display.\n"
+                           "Changing it here keeps the game's render resolution, so it changes the DLSS ratio, not the render cost.\n"
+                           "To keep the quality mode's ratio, set it in the configurator (it also sets the game's Resolution Scale).");
+      DrawResetButton(g_super_sampling, 1.0f, "SWS_SuperSampling");
+      if (gd.last_dlss_output_size.x > 0 && s.sr_draws > 0)
+         ImGui::Text("DLSS: %ux%u -> %ux%u (ratio %.0f%%), display %ux%u", uint32_t(device_data.render_resolution.x), uint32_t(device_data.render_resolution.y), gd.last_dlss_output_size.x, gd.last_dlss_output_size.y,
+            100.f * device_data.render_resolution.x / float(gd.last_dlss_output_size.x), uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
 
       ImGui::SliderFloat("Sharpness", &g_sharpness, 0.f, kMaxSharpness, "%.2f");
       if (ImGui::IsItemDeactivatedAfterEdit())
@@ -1321,6 +1430,9 @@ public:
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
          ImGui::Text("Texture mip LOD bias applied: %.2f", gd.last_mip_lod_bias);
          ImGui::Text("Upscaling/frame: DLSS %u, post-TAA draws %u, tonemap %u, final %u, incomplete %u", s.upscaled_draws, s.post_taa_draws, s.tonemaps_upscaled, s.finals_upscaled, s.upscale_incomplete);
+         ImGui::Text("Supersampling in place/frame: DLAA %u, final downsampled %u", s.downsampled_draws, s.finals_downsampled);
+         if (gd.unknown_downsample_final_hash)
+            ImGui::Text("Unknown final pass permutation (in place, the game downsamples itself): %08X", gd.unknown_downsample_final_hash);
          ImGui::Text("Scene texture: %ux%u fmt %u mips %u array %u misc 0x%X bind 0x%X", gd.last_scene_desc.Width, gd.last_scene_desc.Height, unsigned(gd.last_scene_desc.Format), gd.last_scene_desc.MipLevels,
             gd.last_scene_desc.ArraySize, gd.last_scene_desc.MiscFlags, gd.last_scene_desc.BindFlags);
          {

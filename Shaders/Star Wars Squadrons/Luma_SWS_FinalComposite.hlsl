@@ -2,7 +2,7 @@
 //
 // With a render scale below 100% the game's final pass (a "resample" compute shader permutation) upsamples the render
 // resolution tonemapped scene with a separable 4-tap filter while compositing the UI. With DLSS the tonemapped scene is
-// already at the output resolution, so this replaces that dispatch with the game's own 1:1 permutation logic, transcribed
+// already at the output resolution (or above it with supersampling: then it is downsampled here), so this replaces that dispatch with the game's own 1:1 permutation logic, transcribed
 // from its bytecode (SDR and scRGB output permutations): same constant buffer ("Constants"), same UI overlay, LUT and samplers as bound by
 // the game; only the scene input (t0) is Luma's output resolution tonemap. Feature toggles (UI distortion, chromostereopsis,
 // scanlines, color blindness filters, watermark) stay driven by the game's constants.
@@ -32,12 +32,54 @@ cbuffer Constants : register(b0)
    // [9] x accessibilityBrightness, y accessibilityContrast
 };
 
-// Luma: which permutation of the game's final pass this replaces (they only differ in their very last step)
+// Luma: which permutation of the game's final pass this replaces (they only differ in their very last step), and how the
+// scene is read
 cbuffer SWSFinalConstants : register(b1)
 {
    uint output_mode; // 0 = SDR swapchain (saturate + sRGB encode), 1 = scRGB swapchain (linear x1.25, unclamped)
-   uint3 padding;
+   uint resample;    // 0 = the scene is at the output size (1:1 load), 1 = it is larger (supersampling): filtered downsample
+   uint2 source_size; // the scene's real area (top left of a possibly padded texture)
 };
+
+// Catmull-Rom, support [-2, 2]
+float CatmullRom(float x)
+{
+   x = abs(x);
+   const float x2 = x * x;
+   const float x3 = x2 * x;
+   return (x < 1.0) ? (1.5 * x3 - 2.5 * x2 + 1.0) : ((x < 2.0) ? (-0.5 * x3 + 2.5 * x2 - 4.0 * x + 2.0) : 0.0);
+}
+
+// Supersampling: the output pixel's footprint in the scene, filtered with a Catmull-Rom kernel stretched by the scale
+// (crisp, little aliasing). The scene is the game's tonemap output (perceptually encoded, like the game's own resample).
+float3 DownsampleMain(uint2 tid)
+{
+   const float2 scale = float2(source_size) * cb0[1].zw; // scene pixels per output pixel (>= 1)
+   const float2 center = (float2(tid) + 0.5) * scale;
+   const float2 radius = 2.0 * scale;
+   const int2 first = int2(floor(center - radius + 0.5));
+   const int2 last = int2(floor(center + radius - 0.5));
+   const int2 max_coords = int2(source_size) - 1;
+   float3 sum = 0.0;
+   float weight_sum = 0.0;
+   float3 lo = 1e9;
+   float3 hi = -1e9;
+   [loop] for (int y = first.y; y <= last.y; ++y)
+   {
+      const float wy = CatmullRom((float(y) + 0.5 - center.y) / scale.y);
+      [loop] for (int x = first.x; x <= last.x; ++x)
+      {
+         const float w = wy * CatmullRom((float(x) + 0.5 - center.x) / scale.x);
+         const float3 c = g_mainTexture.Load(int3(clamp(int2(x, y), int2(0, 0), max_coords), 0)).rgb;
+         sum += c * w;
+         weight_sum += w;
+         lo = min(lo, c);
+         hi = max(hi, c);
+      }
+   }
+   // Normalized; the negative lobes can't ring past the footprint's own range
+   return clamp(sum / max(weight_sum, 1e-4), lo, hi);
+}
 
 float3 EncodeSRGB(float3 c)
 {
@@ -60,7 +102,12 @@ void main(uint2 tid : SV_DispatchThreadID)
    const float2 uv = pos * cb0[1].zw;
 
    // The game point-samples its 1:1 main texture at the pixel centre: an exact load
-   const float3 main_color = g_mainTexture.Load(int3(tid, 0)).rgb * cb0[2].x;
+   float3 main_color;
+   [branch] if (resample != 0)
+      main_color = DownsampleMain(tid);
+   else
+      main_color = g_mainTexture.Load(int3(tid, 0)).rgb;
+   main_color *= cb0[2].x;
    float3 color;
    color.r = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.r, 0).x;
    color.g = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.g, 0).x;
