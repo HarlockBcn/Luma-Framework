@@ -92,6 +92,11 @@ namespace
    // ratio comes from the game's own render scale (the configurator sets it to factor x ratio).
    constexpr float kMaxSuperSampling = 3.0f;
    float g_super_sampling = 1.0f;
+   // DLSS off for one target only (the configurator's quality modes, 6 = Off): that target keeps the game's TAA. Both off
+   // turns the upscaler off altogether (SRUserType 0), so these only matter when the other target uses DLSS.
+   constexpr int kQualityModeOff = 6;
+   bool g_flat_dlss_off = false;
+   bool g_vr_dlss_off = false;
    float RoundSuperSampling(float value) { return std::round(std::clamp(value, 1.0f, kMaxSuperSampling) * 10.0f) / 10.0f; }
    // Dev: isolates the upscaling stages (0 normal, 1 DLSS only without the post-TAA draws, 2 the game's scene upsampled)
    int g_upscale_debug_mode = 0;
@@ -2060,7 +2065,7 @@ class StarWarsSquadrons final : public Game
       if (ratio < 1.6f || ratio > 2.4f)
          return false;
       DeviceData* device_data = device->get_private_data<DeviceData>();
-      if (!device_data || !device_data->game || device_data->sr_type == SR::Type::None)
+      if (!device_data || !device_data->game || device_data->sr_type == SR::Type::None || g_vr_dlss_off)
          return false;
       auto& gd = *static_cast<StarWarsSquadronsGameDeviceData*>(device_data->game);
       UpdateVRTarget(gd, true);
@@ -2758,6 +2763,9 @@ public:
       // In VR mode only the eyes are replaced (anything else keeps the native TAA)
       if (gd.vr_mode && vr_eye < 0)
          return DrawOrDispatchOverrideType::None;
+      // DLSS switched off for this target (flat screen or VR) in the configurator: native TAA
+      if (vr_eye >= 0 ? g_vr_dlss_off : g_flat_dlss_off)
+         return DrawOrDispatchOverrideType::None;
       return ReplaceTAAResolve(native_device, native_device_context, device_data, gd, original_draw_dispatch_func, vr_eye);
    }
 
@@ -2837,6 +2845,11 @@ public:
       reshade::get_config_value(nullptr, NAME, "SWS_DebugOverlay", g_debug_overlay);
       reshade::get_config_value(nullptr, NAME, "SWS_SuperSampling", g_super_sampling);
       g_super_sampling = RoundSuperSampling(g_super_sampling);
+      int flat_mode = 0, vr_mode = 0;
+      reshade::get_config_value(nullptr, NAME, "SWS_QualityMode", flat_mode);
+      reshade::get_config_value(nullptr, NAME, "SWS_VRQualityMode", vr_mode);
+      g_flat_dlss_off = flat_mode == kQualityModeOff;
+      g_vr_dlss_off = vr_mode == kQualityModeOff;
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -2886,12 +2899,13 @@ public:
       else
          ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS selected but not running (see diagnostics).");
 
-      if (ImGui::SliderFloat("Supersampling", &g_super_sampling, 1.f, kMaxSuperSampling, "%.1fx"))
+      if (ImGui::SliderFloat("Supersampling (flat screen only)", &g_super_sampling, 1.f, kMaxSuperSampling, "%.1fx"))
          g_super_sampling = RoundSuperSampling(g_super_sampling);
       if (ImGui::IsItemDeactivatedAfterEdit())
          reshade::set_config_value(nullptr, NAME, "SWS_SuperSampling", g_super_sampling);
       if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
          ImGui::SetTooltip("DLSS outputs at the display resolution x this factor, then the image is downsampled to the display.\n"
+                           "Flat screen only: in VR, DLSS outputs at the headset's recommended eye resolution.\n"
                            "Changing it here keeps the game's render resolution, so it changes the DLSS ratio, not the render cost.\n"
                            "To keep the quality mode's ratio, set it in the configurator (it also sets the game's Resolution Scale).");
       DrawResetButton(g_super_sampling, 1.0f, "SWS_SuperSampling");
