@@ -182,6 +182,11 @@
 // Depends on "DEVELOPMENT"
 #define TEST_SR (DEVELOPMENT && 0)
 
+// ReShade's OpenVR hook wraps "IVRCompositor::Submit" in a swapchain of its own: no window, its native object is the
+// "vr::IVRCompositor" (not a DXGI swapchain) and its back buffer is ReShade's side-by-side copy of both eyes. Core's
+// swapchain handling (DXGI descriptions, output resolution, display composition) only applies to the game's window.
+#define SKIP_VR_SWAPCHAIN(swapchain, ...) do { if ((swapchain)->get_hwnd() == nullptr) { return __VA_OPT__(__VA_ARGS__); } } while (0)
+
 #include "dlss/DLSS.h" // see "ENABLE_NGX"
 #include "fsr/FSR.h" // see "ENABLE_FIDELITY_SK"
 #include "fsr/FSR4.h" // see "ENABLE_FSR4"
@@ -2882,6 +2887,7 @@ namespace
    void OnInitSwapchain(reshade::api::swapchain* swapchain, bool resize)
    {
       SKIP_UNSUPPORTED_DEVICE_API(swapchain->get_device()->get_api());
+      SKIP_VR_SWAPCHAIN(swapchain);
 
       OverlayLog::PauseMessages(); // Pause messages until the swapchain has finished resizing, it might take a while
 
@@ -3169,6 +3175,7 @@ namespace
    void OnDestroySwapchain(reshade::api::swapchain* swapchain, bool resize)
    {
       SKIP_UNSUPPORTED_DEVICE_API(swapchain->get_device()->get_api());
+      SKIP_VR_SWAPCHAIN(swapchain);
 
       auto* device = swapchain->get_device();
       DeviceData& device_data = *device->get_private_data<DeviceData>();
@@ -5159,6 +5166,7 @@ namespace
    )
    {
       SKIP_UNSUPPORTED_DEVICE_API(swapchain->get_device()->get_api());
+      SKIP_VR_SWAPCHAIN(swapchain);
 
       ID3D11Device* native_device = (ID3D11Device*)(queue->get_device()->get_native());
       ID3D11DeviceContext* native_device_context = (ID3D11DeviceContext*)(queue->get_immediate_command_list()->get_native());

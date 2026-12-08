@@ -134,13 +134,41 @@ namespace
    std::string g_frame_log;
    uint32_t g_frame_log_count = 0;
    std::string g_frame_log_last_path;
+   bool g_frame_log_vr = false; // this capture spans one VR frame (right eye submit to right eye submit)
+   constexpr size_t kMaxFrameLogSize = 32u << 20;
 
-   std::string DescribeView(ID3D11View* view)
+   // Appends a line to the capture in progress (the caller checks the state)
+   void FrameLogLine(const std::string& line)
    {
-      if (!view)
-         return {};
-      ComPtr<ID3D11Resource> resource;
-      view->GetResource(resource.put());
+      const std::lock_guard lock(g_frame_log_mutex);
+      if (g_frame_log.size() < kMaxFrameLogSize)
+         g_frame_log += std::to_string(g_frame_log_count++) + " " + line + "\n";
+   }
+
+   std::filesystem::path GameFolderFile(const wchar_t* name)
+   {
+      wchar_t exe_path[MAX_PATH] = {};
+      GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+      return std::filesystem::path(exe_path).parent_path() / name;
+   }
+
+   // ---- VR diagnostics file (SWS_VRDiag.txt in the game folder, rewritten every session once VR shows up) ----
+   bool g_vr_diag_started = false;
+   void VRDiagWrite(const std::string& line)
+   {
+      const std::filesystem::path path = GameFolderFile(L"SWS_VRDiag.txt");
+      if (FILE* file = _wfopen(path.c_str(), g_vr_diag_started ? L"ab" : L"wb"))
+      {
+         g_vr_diag_started = true;
+         SYSTEMTIME t;
+         GetLocalTime(&t);
+         fprintf(file, "%02u:%02u:%02u.%03u %s\r\n", t.wHour, t.wMinute, t.wSecond, t.wMilliseconds, line.c_str());
+         fclose(file);
+      }
+   }
+
+   std::string DescribeResource(ID3D11Resource* resource)
+   {
       if (!resource)
          return "?";
       D3D11_RESOURCE_DIMENSION dimension = D3D11_RESOURCE_DIMENSION_UNKNOWN;
@@ -152,7 +180,10 @@ namespace
          resource->QueryInterface(texture.put());
          D3D11_TEXTURE2D_DESC desc;
          texture->GetDesc(&desc);
-         snprintf(text, sizeof(text), "%ux%u/f%u%s", desc.Width, desc.Height, unsigned(desc.Format), desc.ArraySize > 1 ? "/arr" : "");
+         if (desc.ArraySize > 1)
+            snprintf(text, sizeof(text), "%ux%u/f%u/arr%u", desc.Width, desc.Height, unsigned(desc.Format), desc.ArraySize);
+         else
+            snprintf(text, sizeof(text), "%ux%u/f%u", desc.Width, desc.Height, unsigned(desc.Format));
       }
       else if (dimension == D3D11_RESOURCE_DIMENSION_TEXTURE3D)
       {
@@ -174,6 +205,51 @@ namespace
       {
          snprintf(text, sizeof(text), "dim%d", int(dimension));
       }
+      // The resource's identity: tells apart same-sized textures (e.g. one per eye) across the log
+      char id[24];
+      snprintf(id, sizeof(id), "@%04X", unsigned((reinterpret_cast<uintptr_t>(resource) >> 4) & 0xFFFF));
+      return std::string(text) + id;
+   }
+
+   std::string DescribeView(ID3D11View* view)
+   {
+      if (!view)
+         return {};
+      ComPtr<ID3D11Resource> resource;
+      view->GetResource(resource.put());
+      std::string text = DescribeResource(resource.get());
+      // Array views (e.g. stereo rendering into a 2 slice texture): which slices
+      int first = -1, count = 0;
+      if (ComPtr<ID3D11ShaderResourceView> srv; SUCCEEDED(view->QueryInterface(srv.put())))
+      {
+         D3D11_SHADER_RESOURCE_VIEW_DESC d;
+         srv->GetDesc(&d);
+         if (d.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY)
+            first = int(d.Texture2DArray.FirstArraySlice), count = int(d.Texture2DArray.ArraySize);
+      }
+      else if (ComPtr<ID3D11UnorderedAccessView> uav; SUCCEEDED(view->QueryInterface(uav.put())))
+      {
+         D3D11_UNORDERED_ACCESS_VIEW_DESC d;
+         uav->GetDesc(&d);
+         if (d.ViewDimension == D3D11_UAV_DIMENSION_TEXTURE2DARRAY)
+            first = int(d.Texture2DArray.FirstArraySlice), count = int(d.Texture2DArray.ArraySize);
+      }
+      else if (ComPtr<ID3D11RenderTargetView> rtv; SUCCEEDED(view->QueryInterface(rtv.put())))
+      {
+         D3D11_RENDER_TARGET_VIEW_DESC d;
+         rtv->GetDesc(&d);
+         if (d.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2DARRAY)
+            first = int(d.Texture2DArray.FirstArraySlice), count = int(d.Texture2DArray.ArraySize);
+      }
+      else if (ComPtr<ID3D11DepthStencilView> dsv; SUCCEEDED(view->QueryInterface(dsv.put())))
+      {
+         D3D11_DEPTH_STENCIL_VIEW_DESC d;
+         dsv->GetDesc(&d);
+         if (d.ViewDimension == D3D11_DSV_DIMENSION_TEXTURE2DARRAY)
+            first = int(d.Texture2DArray.FirstArraySlice), count = int(d.Texture2DArray.ArraySize);
+      }
+      if (first >= 0)
+         text += "[s" + std::to_string(first) + "+" + std::to_string(count) + "]";
       return text;
    }
 
@@ -328,6 +404,21 @@ namespace
       layout = best;
       return true;
    }
+
+   // The camera position in world space: the projection maps it to (0, 0, z, 0) (its 4th column is (0, 0, z, 0), also
+   // for the asymmetric per-eye frustums of VR), so it is inverse(VP) * (0, 0, 1, 0), dehomogenized.
+   bool CameraPosition(const float* inv_view_projection, bool registers_are_rows, float (&out)[3])
+   {
+      const Mat4 m = LoadMatrix(inv_view_projection, registers_are_rows);
+      const double v[4] = {0.0, 0.0, 1.0, 0.0};
+      double o[4];
+      Transform(m, v, o);
+      if (!std::isfinite(o[3]) || std::fabs(o[3]) < 1e-20)
+         return false;
+      for (int i = 0; i < 3; ++i)
+         out[i] = float(o[i] / o[3]);
+      return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]);
+   }
 } // namespace
 
 struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
@@ -410,6 +501,7 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       uint32_t finals_downsampled = 0;
       uint32_t upscale_incomplete = 0;
       uint32_t post_taa_draws = 0;
+      uint32_t taa_vr = 0; // resolves seen while VR is active (left native)
    };
    Stats frame_stats;      // being accumulated this frame
    Stats last_frame_stats; // shown
@@ -427,6 +519,40 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    float jitter_history_y[kJitterHistory] = {};
    int jitter_history_count = 0;
    int jitter_history_next = 0;
+
+   // ---- VR (OpenVR through ReShade's compositor hook; phase 1: diagnostics only, DLSS stays off) ----
+   // ReShade wraps "IVRCompositor::Submit" in a swapchain without a window, presented once per eye submit
+   std::atomic<bool> vr_active = false;
+   std::mutex vr_mutex; // everything below
+   uint64_t vr_swapchain = 0;
+   uint2 vr_back_buffer_size = {0, 0}; // ReShade's side-by-side copy: 2 x eye width
+   uint32_t vr_back_buffer_format = 0;
+   uint64_t vr_init_tick = 0;
+   bool vr_auto_log_done = false;
+   // One TAA resolve kind, as seen over the current diagnostics window
+   struct VRTaaSig
+   {
+      uint32_t cb_w = 0, cb_h = 0;      // the resolve's real area
+      uint32_t tex_w = 0, tex_h = 0;    // its scene color texture
+      uint32_t tex_array = 0;           // array size of the scene color
+      int color_slice = -1;             // array slice of the scene color view (-1: not an array view)
+      uint32_t out_w = 0, out_h = 0;    // the resolved color target (u3)
+      uint64_t out_id = 0;              // its identity (one per eye if the eyes use separate targets)
+      uint32_t count = 0;
+      float eye[3] = {};                // camera position from the unjittered inverse view projection (last one)
+      float jx = 0.f, jy = 0.f;         // jitter in pixels (last one)
+      bool jitter_ok = false;
+   };
+   static constexpr int kMaxVRTaaSigs = 8;
+   VRTaaSig vr_taa_sigs[kMaxVRTaaSigs];
+   int vr_taa_sig_count = 0;
+   uint32_t vr_window_taa = 0;
+   uint32_t vr_window_desktop_presents = 0;
+   uint32_t vr_window_left_presents = 0;
+   uint32_t vr_window_right_presents = 0;
+   uint64_t vr_window_start_tick = 0;
+   uint32_t vr_diag_lines = 0;
+   std::string vr_last_summary; // shown in the overlay
 };
 
 class StarWarsSquadrons final : public Game
@@ -1189,8 +1315,11 @@ class StarWarsSquadrons final : public Game
          D3D11_VIEWPORT viewport = {};
          UINT viewport_count = 1;
          context->RSGetViewports(&viewport_count, &viewport);
-         char vp[48];
-         snprintf(vp, sizeof(vp), " | VP %.0fx%.0f", viewport.Width, viewport.Height);
+         char vp[64];
+         if (viewport.TopLeftX != 0.f || viewport.TopLeftY != 0.f)
+            snprintf(vp, sizeof(vp), " | VP %.0fx%.0f+%.0f,%.0f", viewport.Width, viewport.Height, viewport.TopLeftX, viewport.TopLeftY);
+         else
+            snprintf(vp, sizeof(vp), " | VP %.0fx%.0f", viewport.Width, viewport.Height);
          line += vp;
          AppendViews(line, "RT", rtvs, 8);
          if (dsv)
@@ -1204,34 +1333,325 @@ class StarWarsSquadrons final : public Game
          for (auto* v : srvs)
             if (v) v->Release();
       }
-      const std::lock_guard lock(g_frame_log_mutex);
-      g_frame_log += std::to_string(g_frame_log_count++) + " " + line + "\n";
+      FrameLogLine(line);
    }
 
-   static void UpdateFrameLog()
+   // ---------------------------------------------------------------- frame log / VR diagnostics ----------------------------------------------------------------
+
+   enum class PresentKind
+   {
+      Desktop,
+      VRLeft,
+      VRRight,
+   };
+   static const char* PresentKindName(PresentKind kind)
+   {
+      return kind == PresentKind::Desktop ? "desktop" : kind == PresentKind::VRLeft ? "VR left eye" : "VR right eye";
+   }
+
+   // Every present (the game's window and ReShade's per-eye VR submits) drives the capture. A capture spans one frame:
+   // from a desktop present to the next one in flat mode, from a right eye submit to the next one in VR (the other presents
+   // in between are marked in the log).
+   static void UpdateFrameLog(PresentKind kind, bool vr_active)
    {
       const int state = g_frame_log_state.load();
+      if (state == 0)
+         return;
+      const bool boundary = vr_active ? (kind == PresentKind::VRRight) : (kind == PresentKind::Desktop);
+      if (state == 2 && !boundary)
+      {
+         FrameLogLine(std::string("=== present: ") + PresentKindName(kind) + " ===");
+         return;
+      }
+      if (!boundary)
+         return;
       if (state == 1)
       {
-         const std::lock_guard lock(g_frame_log_mutex);
-         g_frame_log.clear();
-         g_frame_log_count = 0;
-         g_frame_log_state = 2;
-      }
-      else if (state == 2)
-      {
-         g_frame_log_state = 0;
-         wchar_t exe_path[MAX_PATH] = {};
-         GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
-         std::filesystem::path path = std::filesystem::path(exe_path).parent_path() / "SWS_FrameLog.txt";
-         const std::lock_guard lock(g_frame_log_mutex);
-         if (FILE* file = _wfopen(path.c_str(), L"wb"))
          {
-            fwrite(g_frame_log.data(), 1, g_frame_log.size(), file);
-            fclose(file);
-            g_frame_log_last_path = path.string();
+            const std::lock_guard lock(g_frame_log_mutex);
+            g_frame_log.clear();
+            g_frame_log_count = 0;
+            g_frame_log_vr = vr_active;
+         }
+         FrameLogLine(std::string("=== capture starts after: ") + PresentKindName(kind) + " ===");
+         g_frame_log_state = 2;
+         return;
+      }
+      FrameLogLine(std::string("=== capture ends at: ") + PresentKindName(kind) + " ===");
+      g_frame_log_state = 0;
+      std::filesystem::path path;
+      if (g_frame_log_vr)
+      {
+         SYSTEMTIME t;
+         GetLocalTime(&t);
+         wchar_t name[64];
+         swprintf_s(name, L"SWS_FrameLog_VR_%02u%02u%02u.txt", t.wHour, t.wMinute, t.wSecond);
+         path = GameFolderFile(name);
+      }
+      else
+      {
+         path = GameFolderFile(L"SWS_FrameLog.txt");
+      }
+      const std::lock_guard lock(g_frame_log_mutex);
+      if (FILE* file = _wfopen(path.c_str(), L"wb"))
+      {
+         fwrite(g_frame_log.data(), 1, g_frame_log.size(), file);
+         fclose(file);
+         g_frame_log_last_path = path.string();
+         if (g_frame_log_vr)
+            VRDiagWrite("frame log written: " + path.filename().string());
+      }
+   }
+
+   // Ctrl+Shift+L arms a frame capture (the overlay is hard to reach with a headset on)
+   static void PollFrameLogHotkey()
+   {
+      static bool was_down = false;
+      const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState('L') & 0x8000);
+      if (down && !was_down && g_frame_log_state.load() == 0)
+         g_frame_log_state = 1;
+      was_down = down;
+   }
+
+   static StarWarsSquadronsGameDeviceData* GetGameDeviceData(reshade::api::device* device)
+   {
+      DeviceData* device_data = device ? device->get_private_data<DeviceData>() : nullptr;
+      return (device_data && device_data->game) ? static_cast<StarWarsSquadronsGameDeviceData*>(device_data->game) : nullptr;
+   }
+
+   // ReShade's VR swapchain (no window): its back buffer is ReShade's side-by-side copy of the two submitted eye textures
+   static void OnInitAnySwapchain(reshade::api::swapchain* swapchain, bool resize)
+   {
+      if (swapchain->get_hwnd() != nullptr)
+         return;
+      auto* gd = GetGameDeviceData(swapchain->get_device());
+      if (!gd)
+         return;
+      const reshade::api::resource_desc desc = swapchain->get_device()->get_resource_desc(swapchain->get_back_buffer(0));
+      char line[192];
+      {
+         const std::lock_guard lock(gd->vr_mutex);
+         gd->vr_swapchain = reinterpret_cast<uint64_t>(swapchain);
+         gd->vr_back_buffer_size = {desc.texture.width, desc.texture.height};
+         gd->vr_back_buffer_format = uint32_t(desc.texture.format);
+         if (gd->vr_init_tick == 0)
+            gd->vr_init_tick = GetTickCount64();
+         snprintf(line, sizeof(line), "VR swapchain init%s: side-by-side %ux%u format %u (eye %ux%u)", resize ? " (resize)" : "", desc.texture.width, desc.texture.height,
+            unsigned(desc.texture.format), desc.texture.width / 2, desc.texture.height);
+      }
+      gd->vr_active = true;
+      VRDiagWrite(line);
+   }
+
+   static void OnDestroyAnySwapchain(reshade::api::swapchain* swapchain, bool resize)
+   {
+      if (swapchain->get_hwnd() != nullptr)
+         return;
+      auto* gd = GetGameDeviceData(swapchain->get_device());
+      if (!gd)
+         return;
+      gd->vr_active = false;
+      VRDiagWrite(resize ? "VR swapchain destroyed (resize)" : "VR swapchain destroyed");
+   }
+
+   // Writes the last window's summary (vr_mutex held)
+   static void FlushVRWindow(StarWarsSquadronsGameDeviceData& gd, uint64_t now)
+   {
+      const double seconds = double(now - gd.vr_window_start_tick) / 1000.0;
+      const double since_init = gd.vr_init_tick ? double(now - gd.vr_init_tick) / 1000.0 : 0.0;
+      char head[192];
+      snprintf(head, sizeof(head), "t=%.0fs per second: desktop presents %.1f, VR left %.1f, VR right %.1f, TAA resolves %.1f", since_init, gd.vr_window_desktop_presents / seconds,
+         gd.vr_window_left_presents / seconds, gd.vr_window_right_presents / seconds, gd.vr_window_taa / seconds);
+      std::string text = head;
+      for (int i = 0; i < gd.vr_taa_sig_count; ++i)
+      {
+         const auto& sig = gd.vr_taa_sigs[i];
+         char part[320];
+         snprintf(part, sizeof(part), "\r\n      TAA[%d] x%.1f/s: area %ux%u, color %ux%u arr%u slice %d, out %ux%u @%04X, camera (%.4f, %.4f, %.4f), jitter %s(%+.3f, %+.3f) px", i, sig.count / seconds, sig.cb_w,
+            sig.cb_h, sig.tex_w, sig.tex_h, sig.tex_array, sig.color_slice, sig.out_w, sig.out_h, unsigned((sig.out_id >> 4) & 0xFFFF), sig.eye[0], sig.eye[1], sig.eye[2], sig.jitter_ok ? "" : "FAILED ", sig.jx, sig.jy);
+         text += part;
+      }
+      // Distance between the first two views' cameras: about the IPD (in the game's units) if they are the two eyes
+      if (gd.vr_taa_sig_count >= 2)
+      {
+         const float* a = gd.vr_taa_sigs[0].eye;
+         const float* b = gd.vr_taa_sigs[1].eye;
+         char part[96];
+         snprintf(part, sizeof(part), "\r\n      camera distance TAA[0]-TAA[1]: %.4f", std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2])));
+         text += part;
+      }
+      gd.vr_last_summary = text;
+      gd.vr_taa_sig_count = 0;
+      gd.vr_window_taa = 0;
+      gd.vr_window_desktop_presents = gd.vr_window_left_presents = gd.vr_window_right_presents = 0;
+      gd.vr_window_start_tick = now;
+      // About 10 minutes of 2 second windows
+      if (gd.vr_diag_lines++ < 300)
+         VRDiagWrite(text);
+   }
+
+   static void OnAnyPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect, uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects)
+   {
+      auto* gd = GetGameDeviceData(swapchain->get_device());
+      if (!gd)
+         return;
+      const bool is_vr = swapchain->get_hwnd() == nullptr;
+      // ReShade presents the VR swapchain once per eye, with that eye's half of the side-by-side texture as the rect
+      const PresentKind kind = !is_vr ? PresentKind::Desktop : (dest_rect && dest_rect->left > 0) ? PresentKind::VRRight : PresentKind::VRLeft;
+      const bool vr_active = gd->vr_active.load();
+
+      PollFrameLogHotkey();
+      if (vr_active)
+      {
+         const uint64_t now = GetTickCount64();
+         bool arm_auto_log = false;
+         {
+            const std::lock_guard lock(gd->vr_mutex);
+            if (gd->vr_window_start_tick == 0)
+               gd->vr_window_start_tick = now;
+            if (kind == PresentKind::Desktop)
+               gd->vr_window_desktop_presents++;
+            else if (kind == PresentKind::VRLeft)
+               gd->vr_window_left_presents++;
+            else
+               gd->vr_window_right_presents++;
+            if (now - gd->vr_window_start_tick >= 2000)
+               FlushVRWindow(*gd, now);
+            // One automatic capture 30 seconds into VR (hangar/menu), more with the hotkey
+            if (!gd->vr_auto_log_done && gd->vr_init_tick && now - gd->vr_init_tick >= 30000)
+            {
+               gd->vr_auto_log_done = true;
+               arm_auto_log = true;
+            }
+         }
+         if (arm_auto_log && g_frame_log_state.load() == 0)
+         {
+            g_frame_log_state = 1;
+            VRDiagWrite("automatic frame log armed");
          }
       }
+      UpdateFrameLog(kind, vr_active);
+   }
+
+   // A TAA resolve while VR is active: recorded for the diagnostics, then left to the game
+   static void RecordVRTaaResolve(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd)
+   {
+      StarWarsSquadronsGameDeviceData::VRTaaSig sig;
+      ComPtr<ID3D11ShaderResourceView> srv_color;
+      context->CSGetShaderResources(3, 1, srv_color.put());
+      ComPtr<ID3D11UnorderedAccessView> uav_resolved;
+      context->CSGetUnorderedAccessViews(3, 1, uav_resolved.put());
+      if (srv_color)
+      {
+         ComPtr<ID3D11Resource> resource;
+         srv_color->GetResource(resource.put());
+         ComPtr<ID3D11Texture2D> texture;
+         if (resource && SUCCEEDED(resource->QueryInterface(texture.put())))
+         {
+            D3D11_TEXTURE2D_DESC desc;
+            texture->GetDesc(&desc);
+            sig.tex_w = desc.Width;
+            sig.tex_h = desc.Height;
+            sig.tex_array = desc.ArraySize;
+         }
+         D3D11_SHADER_RESOURCE_VIEW_DESC view_desc;
+         srv_color->GetDesc(&view_desc);
+         if (view_desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY)
+            sig.color_slice = int(view_desc.Texture2DArray.FirstArraySlice);
+      }
+      if (uav_resolved)
+      {
+         ComPtr<ID3D11Resource> resource;
+         uav_resolved->GetResource(resource.put());
+         sig.out_id = reinterpret_cast<uint64_t>(resource.get());
+         ComPtr<ID3D11Texture2D> texture;
+         if (resource && SUCCEEDED(resource->QueryInterface(texture.put())))
+         {
+            D3D11_TEXTURE2D_DESC desc;
+            texture->GetDesc(&desc);
+            sig.out_w = desc.Width;
+            sig.out_h = desc.Height;
+         }
+      }
+      // The constants (immediate context only: the CB shadows are read through it)
+      uint8_t cb_data[kTaaCbSize];
+      if (context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE && ReadTaaConstants(context, gd, cb_data))
+      {
+         memcpy(&sig.cb_w, cb_data + kTaaCbWidthOffset, 4);
+         memcpy(&sig.cb_h, cb_data + kTaaCbWidthOffset + 4, 4);
+         const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
+         const float* inv_u = reinterpret_cast<const float*>(cb_data + kTaaCbInvUnjitteredVPOffset);
+         float jx = 0.f, jy = 0.f;
+         int layout = -1;
+         double errors[2];
+         if (sig.cb_w > 0 && sig.cb_h > 0 && ComputeJitterNDCAutoLayout(inv_j, inv_u, sig.cb_w, sig.cb_h, jx, jy, layout, errors))
+         {
+            sig.jitter_ok = true;
+            sig.jx = (g_jitter_flip_x ? 1.f : -1.f) * jx * 0.5f * float(sig.cb_w);
+            sig.jy = (g_jitter_flip_y ? 1.f : -1.f) * jy * 0.5f * float(sig.cb_h);
+         }
+         CameraPosition(inv_u, (layout >= 0 ? layout : (std::max)(gd.jitter_layout, 0)) == 1, sig.eye);
+      }
+      if (g_frame_log_state.load(std::memory_order_relaxed) == 2)
+      {
+         char line[256];
+         snprintf(line, sizeof(line), "    TAA area %ux%u, camera (%.4f, %.4f, %.4f), jitter %s(%+.3f, %+.3f) px", sig.cb_w, sig.cb_h, sig.eye[0], sig.eye[1], sig.eye[2], sig.jitter_ok ? "" : "FAILED ", sig.jx, sig.jy);
+         FrameLogLine(line);
+      }
+
+      const std::lock_guard lock(gd.vr_mutex);
+      gd.vr_window_taa++;
+      for (int i = 0; i < gd.vr_taa_sig_count; ++i)
+      {
+         auto& known = gd.vr_taa_sigs[i];
+         if (known.cb_w == sig.cb_w && known.cb_h == sig.cb_h && known.tex_w == sig.tex_w && known.tex_h == sig.tex_h && known.color_slice == sig.color_slice && known.out_id == sig.out_id)
+         {
+            sig.count = known.count + 1;
+            known = sig;
+            return;
+         }
+      }
+      if (gd.vr_taa_sig_count < StarWarsSquadronsGameDeviceData::kMaxVRTaaSigs)
+      {
+         sig.count = 1;
+         gd.vr_taa_sigs[gd.vr_taa_sig_count++] = sig;
+      }
+   }
+
+   // Copies, for the frame log (the eye textures may be filled by copies rather than draws)
+   static void LogCopy(const char* what, reshade::api::command_list* cmd_list, reshade::api::resource source, reshade::api::resource dest)
+   {
+      auto* context = reinterpret_cast<ID3D11DeviceContext*>(cmd_list->get_native());
+      const bool immediate = context && context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE;
+      FrameLogLine(std::string(immediate ? "I " : "D ") + what + " " + DescribeResource(reinterpret_cast<ID3D11Resource*>(source.handle)) + " -> " +
+                   DescribeResource(reinterpret_cast<ID3D11Resource*>(dest.handle)));
+   }
+   static bool OnLogCopyResource(reshade::api::command_list* cmd_list, reshade::api::resource source, reshade::api::resource dest)
+   {
+      if (g_frame_log_state.load(std::memory_order_relaxed) == 2)
+         LogCopy("COPY", cmd_list, source, dest);
+      return false;
+   }
+   static bool OnLogCopyTextureRegion(reshade::api::command_list* cmd_list, reshade::api::resource source, uint32_t source_subresource, const reshade::api::subresource_box* source_box, reshade::api::resource dest,
+      uint32_t dest_subresource, const reshade::api::subresource_box* dest_box, reshade::api::filter_mode filter)
+   {
+      if (g_frame_log_state.load(std::memory_order_relaxed) == 2)
+      {
+         char what[96];
+         if (source_box)
+            snprintf(what, sizeof(what), "COPY REGION sub %u->%u box %u,%u-%u,%u", source_subresource, dest_subresource, source_box->left, source_box->top, source_box->right, source_box->bottom);
+         else
+            snprintf(what, sizeof(what), "COPY REGION sub %u->%u", source_subresource, dest_subresource);
+         LogCopy(what, cmd_list, source, dest);
+      }
+      return false;
+   }
+   static bool OnLogResolveTextureRegion(reshade::api::command_list* cmd_list, reshade::api::resource source, uint32_t source_subresource, const reshade::api::subresource_box* source_box, reshade::api::resource dest,
+      uint32_t dest_subresource, uint32_t dest_x, uint32_t dest_y, uint32_t dest_z, reshade::api::format format)
+   {
+      if (g_frame_log_state.load(std::memory_order_relaxed) == 2)
+         LogCopy("RESOLVE (MSAA)", cmd_list, source, dest);
+      return false;
    }
 
    static void DrawSettingCheckbox(const char* label, const char* key, bool& value, bool default_value, const char* tooltip)
@@ -1262,6 +1682,13 @@ public:
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+      // VR diagnostics and the frame log (every present, including ReShade's VR swapchain, which Core ignores)
+      reshade::register_event<reshade::addon_event::init_swapchain>(OnInitAnySwapchain);
+      reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroyAnySwapchain);
+      reshade::register_event<reshade::addon_event::present>(OnAnyPresent);
+      reshade::register_event<reshade::addon_event::copy_resource>(OnLogCopyResource);
+      reshade::register_event<reshade::addon_event::copy_texture_region>(OnLogCopyTextureRegion);
+      reshade::register_event<reshade::addon_event::resolve_texture_region>(OnLogResolveTextureRegion);
    }
 
    void OnCreateDevice(ID3D11Device* native_device, DeviceData& device_data) override
@@ -1341,6 +1768,13 @@ public:
 
       device_data.taa_detected = true;
       gd.frame_stats.taa_resolves++;
+      // VR: DLSS isn't wired for the per-eye views yet (phase 1 only records them), the game keeps its TAA
+      if (gd.vr_active.load(std::memory_order_relaxed))
+      {
+         gd.frame_stats.taa_vr++;
+         RecordVRTaaResolve(native_device_context, gd);
+         return DrawOrDispatchOverrideType::None;
+      }
       if (native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
       {
          gd.frame_stats.taa_deferred++;
@@ -1366,7 +1800,6 @@ public:
       gd.tonemap_target.reset();
       gd.last_frame_stats = gd.frame_stats;
       gd.frame_stats = {};
-      UpdateFrameLog();
 
       // Texture mip LOD bias, picked up by the game's (anisotropic) samplers as they are bound. Vanilla (0) without DLSS.
       const bool sr_drawing = gd.sr_active && gd.last_frame_stats.sr_draws > 0;
@@ -1412,7 +1845,9 @@ public:
       ImGui::NewLine();
       ImGui::Text("%s", kModDisplayName);
       const bool dlss_selected = device_data.sr_type == SR::Type::DLSS;
-      if (!device_data.taa_detected)
+      if (gd.vr_active.load())
+         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: VR detected - native TAA (DLSS in VR is in development: recording diagnostics to SWS_VRDiag.txt).");
+      else if (!device_data.taa_detected)
          ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: waiting for the game's TAA (set Anti-Aliasing to High/Low in the game options).");
       else if (!dlss_selected)
          ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: native TAA (select DLSS in \"Super Resolution\" above).");
@@ -1469,7 +1904,16 @@ public:
 
       if (ImGui::TreeNode("Diagnostics"))
       {
-         ImGui::Text("TAA resolves/frame: %u (deferred %u, other size %u)", s.taa_resolves, s.taa_deferred, s.taa_size_mismatch);
+         ImGui::Text("TAA resolves/frame: %u (deferred %u, other size %u, VR %u)", s.taa_resolves, s.taa_deferred, s.taa_size_mismatch, s.taa_vr);
+         {
+            const std::lock_guard lock(gd.vr_mutex);
+            if (gd.vr_swapchain != 0)
+            {
+               ImGui::Text("VR swapchain: %s, side-by-side %ux%u format %u", gd.vr_active.load() ? "active" : "destroyed", gd.vr_back_buffer_size.x, gd.vr_back_buffer_size.y, gd.vr_back_buffer_format);
+               if (!gd.vr_last_summary.empty())
+                  ImGui::TextUnformatted(gd.vr_last_summary.c_str());
+            }
+         }
          ImGui::Text("TAA size: %ux%u (textures %ux%u), output size: %ux%u", gd.last_taa_size.x, gd.last_taa_size.y, gd.last_texture_size.x, gd.last_texture_size.y,
             uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
@@ -1515,7 +1959,8 @@ public:
          if (ImGui::Button("Log frame (dev)"))
             g_frame_log_state = 1;
          if (ImGui::IsItemHovered())
-            ImGui::SetTooltip("Writes every draw/dispatch of the next frame (shaders, targets, inputs) to SWS_FrameLog.txt in the game folder.");
+            ImGui::SetTooltip("Writes every draw/dispatch of the next frame (shaders, targets, inputs) to SWS_FrameLog.txt in the game folder.\n"
+                              "Hotkey: Ctrl+Shift+L. In VR the capture spans one VR frame and goes to SWS_FrameLog_VR_<time>.txt.");
          if (!g_frame_log_last_path.empty())
          {
             ImGui::SameLine();
