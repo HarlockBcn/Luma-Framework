@@ -600,6 +600,15 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    uint64_t vr_window_start_tick = 0;
    uint32_t vr_diag_lines = 0;
    std::string vr_last_summary; // shown in the overlay
+
+   // ---- Frame pacing (desktop window): how long the game's Present call blocks, and the frame interval ----
+   // In VR the window is a mirror presented once per frame: if presenting it waits for the monitor, it caps the headset.
+   LARGE_INTEGER present_start = {};      // QPC at the desktop present event (just before the real Present)
+   LARGE_INTEGER last_present_start = {};
+   double present_block_ms_sum = 0.0, present_block_ms_max = 0.0;
+   double frame_interval_ms_sum = 0.0, frame_interval_ms_max = 0.0;
+   uint32_t present_block_count = 0, frame_interval_count = 0;
+   std::string desktop_swapchain_info; // its DXGI description and the monitor's refresh rate
 };
 
 class StarWarsSquadrons final : public Game
@@ -1684,11 +1693,14 @@ class StarWarsSquadrons final : public Game
    // ReShade's VR swapchain (no window): its back buffer is ReShade's side-by-side copy of the two submitted eye textures
    static void OnInitAnySwapchain(reshade::api::swapchain* swapchain, bool resize)
    {
-      if (swapchain->get_hwnd() != nullptr)
-         return;
       auto* gd = GetGameDeviceData(swapchain->get_device());
       if (!gd)
          return;
+      if (swapchain->get_hwnd() != nullptr)
+      {
+         DescribeDesktopSwapchain(swapchain, *gd);
+         return;
+      }
       const reshade::api::resource_desc desc = swapchain->get_device()->get_resource_desc(swapchain->get_back_buffer(0));
       char line[192];
       {
@@ -1729,6 +1741,17 @@ class StarWarsSquadrons final : public Game
       snprintf(mode, sizeof(mode), "\r\n      VR mode %s (eye %ux%u, camera distance %.4f), DLSS eye draws last frame %u, DLSS failures %u", gd.vr_mode ? "ON" : "off", gd.vr_eye_size.x, gd.vr_eye_size.y,
          gd.vr_camera_distance, gd.last_frame_stats.vr_eye_draws, gd.last_frame_stats.sr_failures);
       text += mode;
+      // Frame pacing: the window's Present (a mirror in VR) blocking means it waits for the monitor
+      if (gd.present_block_count > 0 && gd.frame_interval_count > 0)
+      {
+         char pacing[384];
+         snprintf(pacing, sizeof(pacing), "\r\n      frame interval %.2f ms avg (%.2f max), desktop Present call %.2f ms avg (%.2f max); %s", gd.frame_interval_ms_sum / gd.frame_interval_count, gd.frame_interval_ms_max,
+            gd.present_block_ms_sum / gd.present_block_count, gd.present_block_ms_max, gd.desktop_swapchain_info.c_str());
+         text += pacing;
+      }
+      gd.present_block_ms_sum = gd.present_block_ms_max = 0.0;
+      gd.frame_interval_ms_sum = gd.frame_interval_ms_max = 0.0;
+      gd.present_block_count = gd.frame_interval_count = 0;
       // The DLSS GPU time over this window (per eye)
       for (int slot = 0; slot < 2; ++slot)
       {
@@ -1769,6 +1792,51 @@ class StarWarsSquadrons final : public Game
          VRDiagWrite(text);
    }
 
+   // After the real Present returned (desktop window): the time spent inside it
+   static void OnFinishPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain)
+   {
+      if (swapchain->get_hwnd() == nullptr)
+         return;
+      auto* gd = GetGameDeviceData(swapchain->get_device());
+      if (!gd || gd->present_start.QuadPart == 0)
+         return;
+      LARGE_INTEGER now, frequency;
+      QueryPerformanceCounter(&now);
+      QueryPerformanceFrequency(&frequency);
+      const double blocked = double(now.QuadPart - gd->present_start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+      gd->present_start.QuadPart = 0;
+      const std::lock_guard lock(gd->vr_mutex);
+      gd->present_block_ms_sum += blocked;
+      gd->present_block_ms_max = (std::max)(gd->present_block_ms_max, blocked);
+      gd->present_block_count++;
+   }
+
+   // The game's window swapchain: its DXGI description and its monitor's refresh rate (frame pacing diagnostics)
+   static void DescribeDesktopSwapchain(reshade::api::swapchain* swapchain, StarWarsSquadronsGameDeviceData& gd)
+   {
+      auto* native = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native());
+      DXGI_SWAP_CHAIN_DESC desc = {};
+      if (!native || FAILED(native->GetDesc(&desc)))
+         return;
+      BOOL fullscreen = FALSE;
+      native->GetFullscreenState(&fullscreen, nullptr);
+      DEVMODEW mode = {};
+      mode.dmSize = sizeof(mode);
+      MONITORINFOEXW monitor = {};
+      monitor.cbSize = sizeof(monitor);
+      DWORD monitor_hz = 0;
+      if (GetMonitorInfoW(MonitorFromWindow(desc.OutputWindow, MONITOR_DEFAULTTONEAREST), &monitor) && EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode))
+         monitor_hz = mode.dmDisplayFrequency;
+      UINT max_latency = 0;
+      if (ComPtr<IDXGIDevice1> dxgi_device; SUCCEEDED(reinterpret_cast<ID3D11Device*>(swapchain->get_device()->get_native())->QueryInterface(dxgi_device.put())))
+         dxgi_device->GetMaximumFrameLatency(&max_latency);
+      char text[256];
+      snprintf(text, sizeof(text), "desktop swapchain %ux%u format %u, %u buffers, swap effect %d, flags 0x%X, %s, max frame latency %u; monitor %u Hz", desc.BufferDesc.Width, desc.BufferDesc.Height,
+         unsigned(desc.BufferDesc.Format), desc.BufferCount, int(desc.SwapEffect), desc.Flags, fullscreen ? "exclusive fullscreen" : "windowed", max_latency, unsigned(monitor_hz));
+      const std::lock_guard lock(gd.vr_mutex);
+      gd.desktop_swapchain_info = text;
+   }
+
    static void OnAnyPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swapchain, const reshade::api::rect* source_rect, const reshade::api::rect* dest_rect, uint32_t dirty_rect_count, const reshade::api::rect* dirty_rects)
    {
       auto* gd = GetGameDeviceData(swapchain->get_device());
@@ -1778,6 +1846,24 @@ class StarWarsSquadrons final : public Game
       // ReShade presents the VR swapchain once per eye, with that eye's half of the side-by-side texture as the rect
       const PresentKind kind = !is_vr ? PresentKind::Desktop : (dest_rect && dest_rect->left > 0) ? PresentKind::VRRight : PresentKind::VRLeft;
       const bool vr = gd->vr_active.load() || gd->vr_mode;
+
+      if (kind == PresentKind::Desktop)
+      {
+         LARGE_INTEGER now;
+         QueryPerformanceCounter(&now);
+         if (gd->last_present_start.QuadPart != 0)
+         {
+            LARGE_INTEGER frequency;
+            QueryPerformanceFrequency(&frequency);
+            const double interval = double(now.QuadPart - gd->last_present_start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+            const std::lock_guard lock(gd->vr_mutex);
+            gd->frame_interval_ms_sum += interval;
+            gd->frame_interval_ms_max = (std::max)(gd->frame_interval_ms_max, interval);
+            gd->frame_interval_count++;
+         }
+         gd->last_present_start = now;
+         gd->present_start = now;
+      }
 
       PollFrameLogHotkey();
       if (vr)
@@ -1955,6 +2041,7 @@ public:
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitAnySwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroyAnySwapchain);
       reshade::register_event<reshade::addon_event::present>(OnAnyPresent);
+      reshade::register_event<reshade::addon_event::finish_present>(OnFinishPresent);
       reshade::register_event<reshade::addon_event::copy_resource>(OnLogCopyResource);
       reshade::register_event<reshade::addon_event::copy_texture_region>(OnLogCopyTextureRegion);
       reshade::register_event<reshade::addon_event::resolve_texture_region>(OnLogResolveTextureRegion);
