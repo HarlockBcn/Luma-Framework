@@ -190,7 +190,7 @@ namespace
    // DXGI's own Present/Present1, which ReShade's swapchain calls with the game's arguments) also records how the game
    // presents the window (diagnostics). Ctrl+Shift+M toggles the setting.
    constexpr const char* kSkipMirrorHotkeyName = "Ctrl+Shift+M";
-   std::atomic<bool> g_vr_skip_mirror = true; // SWS_VRSkipMirror: only applied while in VR
+   std::atomic<bool> g_vr_skip_mirror = false; // SWS_VRSkipMirror (default off): only applied while in VR
    std::atomic<bool> g_window_present_vr = false;                          // set by the window's present event, right before the real Present
    std::atomic<void*> g_window_swapchain = nullptr;                         // the game's window swapchain (DXGI's, below ReShade)
    std::mutex g_window_present_hook_mutex;
@@ -3057,7 +3057,7 @@ public:
       g_flat_dlss_off = flat_mode == kQualityModeOff;
       g_vr_dlss_off = vr_mode == kQualityModeOff;
 #if SWS_WINDOW_PRESENT_HOOK
-      bool skip_mirror = true;
+      bool skip_mirror = false;
       reshade::get_config_value(nullptr, NAME, "SWS_VRSkipMirror", skip_mirror);
       g_vr_skip_mirror = skip_mirror;
 #endif
