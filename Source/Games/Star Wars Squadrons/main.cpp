@@ -493,6 +493,10 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Texture2D> post_draws_copy;
    ComPtr<ID3D11ShaderResourceView> post_draws_copy_srv;
    uint32_t post_draws_count = 0; // this frame
+   // The snapshot is taken once, after the last post-TAA draw: right before the next draw/dispatch that isn't one
+   // (the bloom chain writes into the scene), instead of a full copy after each of them (up to 20 per eye in VR)
+   bool post_copy_pending = false;
+   ComPtr<ID3D11Resource> post_copy_source;
    D3D11_TEXTURE2D_DESC last_scene_desc = {}; // the TAA resolve target's description (diagnostics)
    ComPtr<ID3D11Texture2D> composed;        // DLSS + sharpening + post-TAA draws (output resolution, linear HDR)
    ComPtr<ID3D11ShaderResourceView> composed_srv;
@@ -1748,6 +1752,22 @@ class StarWarsSquadrons final : public Game
    // Per eye, after its TAA (DLSS upscaled it into its own output): the post-TAA pass, the tonemap and the UI, then at the
    // end of the frame the composition of both eyes into the side-by-side texture the game submits.
 
+   // The post-TAA snapshot (see "post_copy_pending")
+   static void MarkPostCopy(StarWarsSquadronsGameDeviceData& gd, ID3D11Resource* source)
+   {
+      gd.post_copy_pending = true;
+      gd.post_copy_source = source;
+   }
+   static void FlushPostCopy(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd)
+   {
+      if (!gd.post_copy_pending)
+         return;
+      gd.post_copy_pending = false;
+      if (gd.post_draws_copy && gd.post_copy_source)
+         context->CopySubresourceRegion(gd.post_draws_copy.get(), 0, 0, 0, 0, gd.post_copy_source.get(), 0, nullptr);
+      gd.post_copy_source.reset();
+   }
+
    // Post-TAA draws before the tonemap: into the scene itself (lens flares, as in flat mode), or VR's full screen pass that
    // reads the scene and writes a new render size scene the bloom and tonemap then use. Snapshot right after it: the
    // delta to the TAA output is added (upsampled) to the DLSS image.
@@ -1765,7 +1785,7 @@ class StarWarsSquadrons final : public Game
       if (target.get() == gd.scene_texture.get())
       {
          (*original_draw)();
-         context->CopySubresourceRegion(gd.post_draws_copy.get(), 0, 0, 0, 0, target.get(), 0, nullptr);
+         MarkPostCopy(gd, target.get());
          gd.post_draws_count++;
          gd.frame_stats.post_taa_draws++;
          return true;
@@ -1788,7 +1808,7 @@ class StarWarsSquadrons final : public Game
       if (target_desc.Width != copy_desc.Width || target_desc.Height != copy_desc.Height || target_desc.Format != copy_desc.Format)
          return false;
       (*original_draw)();
-      context->CopySubresourceRegion(gd.post_draws_copy.get(), 0, 0, 0, 0, target.get(), 0, nullptr);
+      MarkPostCopy(gd, target.get());
       gd.post_draws_count++;
       gd.frame_stats.post_taa_draws++;
       gd.scene_texture = target; // the tonemap reads this one
@@ -2611,6 +2631,25 @@ public:
          return DrawOrDispatchOverrideType::None;
       auto& gd = GetGameDeviceData(device_data);
 
+      // A pending post-TAA snapshot is taken before anything but another draw into the same scene
+      if (gd.post_copy_pending && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      {
+         bool another_post_draw = false;
+         if ((stages & reshade::api::shader_stage::pixel) != 0)
+         {
+            ComPtr<ID3D11RenderTargetView> rtv;
+            native_device_context->OMGetRenderTargets(1, rtv.put(), nullptr);
+            if (rtv)
+            {
+               ComPtr<ID3D11Resource> target;
+               rtv->GetResource(target.put());
+               another_post_draw = target.get() == gd.post_copy_source.get();
+            }
+         }
+         if (!another_post_draw)
+            FlushPostCopy(native_device_context, gd);
+      }
+
       // VR upscaling: the side-by-side composition into an enlarged texture, and the current eye's chain after its TAA
       if ((stages & reshade::api::shader_stage::pixel) != 0 && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
       {
@@ -2652,7 +2691,7 @@ public:
                if (target.get() == gd.scene_texture.get())
                {
                   (*original_draw_dispatch_func)();
-                  native_device_context->CopySubresourceRegion(gd.post_draws_copy.get(), 0, 0, 0, 0, target.get(), 0, nullptr);
+                  MarkPostCopy(gd, target.get());
                   gd.post_draws_count++;
                   gd.frame_stats.post_taa_draws++;
                   return DrawOrDispatchOverrideType::Replaced;
@@ -2724,6 +2763,12 @@ public:
       device_data.has_drawn_sr = false;
       gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
       UpdateVRMode(gd);
+      {
+         ComPtr<ID3D11DeviceContext> immediate_context;
+         native_device->GetImmediateContext(immediate_context.put());
+         if (immediate_context)
+            FlushPostCopy(immediate_context.get(), gd);
+      }
       // VR upscaling: the eyes start over next frame; the target size is known once OpenVR is up
       if (gd.vr_up_eye >= 0 && !gd.vr_up_tonemapped)
          gd.frame_stats.upscale_incomplete++;
