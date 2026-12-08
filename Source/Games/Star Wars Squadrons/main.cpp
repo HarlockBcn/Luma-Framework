@@ -40,8 +40,8 @@
 #include <array>
 #include <cmath>
 
-// Development builds: the game's window Present is hooked to study how it paces VR (see "InstallWindowPresentHook")
-#if DEVELOPMENT && ENABLE_SAFETYHOOK
+// The game's window Present is hooked: in VR it can be skipped, so the monitor doesn't pace the headset (see "InstallWindowPresentHook")
+#if ENABLE_SAFETYHOOK
 #define SWS_WINDOW_PRESENT_HOOK 1
 #else
 #define SWS_WINDOW_PRESENT_HOOK 0
@@ -183,23 +183,14 @@ namespace
    }
 
 #if SWS_WINDOW_PRESENT_HOOK
-   // ---- The game's window Present, hooked below ReShade (development builds) ----
-   // In VR the window is only a mirror, but its Present paces the game to the monitor (see docs/vr.md). The hook (on DXGI's
-   // own Present/Present1, which ReShade's swapchain calls with the game's arguments) records how the game presents it:
-   // sync interval, flags, result and the time spent inside DXGI. To test, while in VR it can also stop the window's
-   // Present from waiting (sync interval 0) or skip it (the window keeps its last image). Ctrl+Shift+M cycles the modes.
-   enum class WindowPresentMode : int
-   {
-      Game = 0,
-      NoWait = 1,
-      Skip = 2,
-      Count = 3
-   };
-   const char* WindowPresentModeName(int mode)
-   {
-      return mode == int(WindowPresentMode::NoWait) ? "don't wait (sync interval 0)" : mode == int(WindowPresentMode::Skip) ? "skip (no mirror)" : "game's";
-   }
-   std::atomic<int> g_window_present_mode = int(WindowPresentMode::Game); // applied only in VR; not saved
+   // ---- The game's window Present, hooked below ReShade ----
+   // In VR the window is only a mirror, but its Present paces the game to the monitor: the game presents it with sync
+   // interval 0, yet DWM throttles the windowed (blt model) swapchain to the monitor's refresh rate (see docs/vr.md).
+   // "Skip mirror" doesn't present it while in VR (it keeps its last image), so OpenVR alone paces the game. The hook (on
+   // DXGI's own Present/Present1, which ReShade's swapchain calls with the game's arguments) also records how the game
+   // presents the window (diagnostics). Ctrl+Shift+M toggles the setting.
+   constexpr const char* kSkipMirrorHotkeyName = "Ctrl+Shift+M";
+   std::atomic<bool> g_vr_skip_mirror = true; // SWS_VRSkipMirror: only applied while in VR
    std::atomic<bool> g_window_present_vr = false;                          // set by the window's present event, right before the real Present
    std::atomic<void*> g_window_swapchain = nullptr;                         // the game's window swapchain (DXGI's, below ReShade)
    std::mutex g_window_present_hook_mutex;
@@ -216,7 +207,7 @@ namespace
       uint32_t flags_seen = 0;      // all the flags seen, OR'ed
       uint32_t ok = 0, occluded = 0, failed = 0;
       HRESULT last_failure = S_OK;
-      uint32_t changed = 0, skipped = 0; // by the test mode
+      uint32_t skipped = 0; // by "skip mirror"
       double real_ms_sum = 0.0, real_ms_max = 0.0; // time inside DXGI's Present
       uint32_t real_count = 0;
    };
@@ -243,26 +234,15 @@ namespace
          return call(sync_interval);
       }
       const bool vr = g_window_present_vr.load();
-      const int mode = vr ? g_window_present_mode.load() : int(WindowPresentMode::Game);
       const bool test_only = (flags & DXGI_PRESENT_TEST) != 0;
-      bool skipped = false, changed = false;
+      const bool skipped = vr && g_vr_skip_mirror.load() && !test_only;
       HRESULT hr = S_OK;
       double ms = -1.0;
-      if (mode == int(WindowPresentMode::Skip) && !test_only)
+      if (!skipped)
       {
-         skipped = true;
-      }
-      else
-      {
-         UINT sync = sync_interval;
-         if (mode == int(WindowPresentMode::NoWait) && sync != 0 && !test_only)
-         {
-            sync = 0;
-            changed = true;
-         }
          LARGE_INTEGER start, end, frequency;
          QueryPerformanceCounter(&start);
-         hr = call(sync);
+         hr = call(sync_interval);
          QueryPerformanceCounter(&end);
          QueryPerformanceFrequency(&frequency);
          ms = double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
@@ -282,7 +262,6 @@ namespace
       }
       else
          s.ok++;
-      s.changed += changed ? 1 : 0;
       s.skipped += skipped ? 1 : 0;
       if (ms >= 0.0)
       {
@@ -339,9 +318,9 @@ namespace
    std::string DescribeWindowPresentStats(const WindowPresentStats& s, double seconds)
    {
       char text[384];
-      snprintf(text, sizeof(text), "%.1f/s (Present1 %u), sync interval asked 0:%u 1:%u 2:%u 3:%u 4+:%u, flags 0x%X, inside DXGI %.2f ms avg (%.2f max), ok %u, occluded %u, failed %u (0x%08X), test mode changed %u, skipped %u",
+      snprintf(text, sizeof(text), "%.1f/s (Present1 %u), sync interval asked 0:%u 1:%u 2:%u 3:%u 4+:%u, flags 0x%X, inside DXGI %.2f ms avg (%.2f max), ok %u, occluded %u, failed %u (0x%08X), skipped %u",
          seconds > 0.0 ? s.calls / seconds : 0.0, s.present1_calls, s.sync_counts[0], s.sync_counts[1], s.sync_counts[2], s.sync_counts[3], s.sync_counts[4], s.flags_seen,
-         s.real_count ? s.real_ms_sum / s.real_count : 0.0, s.real_ms_max, s.ok, s.occluded, s.failed, unsigned(s.last_failure), s.changed, s.skipped);
+         s.real_count ? s.real_ms_sum / s.real_count : 0.0, s.real_ms_max, s.ok, s.occluded, s.failed, unsigned(s.last_failure), s.skipped);
       return text;
    }
 #endif
@@ -2410,18 +2389,21 @@ class StarWarsSquadrons final : public Game
    }
 
 #if SWS_WINDOW_PRESENT_HOOK
-   // Ctrl+Shift+M cycles the window Present test mode (VR only; the panel has the same setting)
-   static void PollWindowPresentModeHotkey()
+   // Ctrl+Shift+M toggles "skip mirror" (saved, as from the panel)
+   static void PollSkipMirrorHotkey()
    {
       static bool was_down = false;
       const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState('M') & 0x8000);
       if (down && !was_down)
-      {
-         const int mode = (g_window_present_mode.load() + 1) % int(WindowPresentMode::Count);
-         g_window_present_mode = mode;
-         VRDiagWrite(std::string("window Present test mode (Ctrl+Shift+M): ") + WindowPresentModeName(mode));
-      }
+         SetSkipMirror(!g_vr_skip_mirror.load(), kSkipMirrorHotkeyName);
       was_down = down;
+   }
+
+   static void SetSkipMirror(bool skip, const char* source)
+   {
+      g_vr_skip_mirror = skip;
+      reshade::set_config_value(nullptr, NAME, "SWS_VRSkipMirror", skip);
+      VRDiagWrite(std::string("skip mirror ") + (skip ? "on" : "off") + " (" + source + ")");
    }
 #endif
 
@@ -2524,7 +2506,7 @@ class StarWarsSquadrons final : public Game
             const std::lock_guard lock_hook(g_window_present_hook_mutex);
             line += !g_window_present_hook_tried ? "not installed" : g_window_present_hook_ok ? (g_window_present1_hook_ok ? "Present+Present1" : "Present only") : "FAILED";
          }
-         line += std::string(", test mode: ") + WindowPresentModeName(g_window_present_mode.load()) + ")";
+         line += std::string(", skip mirror ") + (g_vr_skip_mirror.load() ? "on" : "off") + ")";
          const std::lock_guard lock_stats(g_window_present_stats_mutex);
          line += " VR: " + DescribeWindowPresentStats(g_window_present_stats[1], seconds);
          if (g_window_present_stats[0].calls > 0)
@@ -2658,7 +2640,7 @@ class StarWarsSquadrons final : public Game
 
       PollFrameLogHotkey();
 #if SWS_WINDOW_PRESENT_HOOK
-      PollWindowPresentModeHotkey();
+      PollSkipMirrorHotkey();
 #endif
       if (vr)
       {
@@ -3074,6 +3056,11 @@ public:
       reshade::get_config_value(nullptr, NAME, "SWS_VRQualityMode", vr_mode);
       g_flat_dlss_off = flat_mode == kQualityModeOff;
       g_vr_dlss_off = vr_mode == kQualityModeOff;
+#if SWS_WINDOW_PRESENT_HOOK
+      bool skip_mirror = true;
+      reshade::get_config_value(nullptr, NAME, "SWS_VRSkipMirror", skip_mirror);
+      g_vr_skip_mirror = skip_mirror;
+#endif
    }
 
    void DrawImGuiSettings(DeviceData& device_data) override
@@ -3164,6 +3151,26 @@ public:
          ImGui::SetTooltip("Makes the game sample sharper texture mips while DLSS is active.\nDLSS turns the extra detail into real texture detail (NVIDIA recommends -1).\nLower values = more detail, but can shimmer. 0 = game default.");
       DrawResetButton(g_lod_bias, kDefaultLodBias, "SWS_LodBias");
       DrawSettingCheckbox("DLSS Auto Exposure", "SWS_AutoExposure", g_auto_exposure, true, "Let DLSS compute the exposure itself (recommended).");
+#if SWS_WINDOW_PRESENT_HOOK
+      {
+         bool skip_mirror = g_vr_skip_mirror.load();
+         if (ImGui::Checkbox("VR: skip the desktop mirror (Ctrl+Shift+M)", &skip_mirror))
+            SetSkipMirror(skip_mirror, "panel");
+         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("In VR the game's window on the monitor only mirrors the headset, but presenting it waits for the monitor:\n"
+                              "VR runs at most at the monitor's refresh rate (e.g. 60 fps on a 60 Hz monitor).\n"
+                              "Skipping it lets VR run at the headset's refresh rate; the window keeps its last image.\n"
+                              "Ctrl+Shift+M toggles it in game (this panel only updates in the window while the mirror isn't skipped).");
+         if (gd.vr_mode || gd.vr_active.load())
+         {
+            ImGui::SameLine();
+            if (g_vr_skip_mirror.load())
+               ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "VR: mirror skipped, the headset sets the frame rate");
+            else
+               ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "VR: frame rate limited to the monitor's refresh rate");
+         }
+      }
+#endif
 
       if (ImGui::TreeNode("Diagnostics"))
       {
@@ -3179,16 +3186,6 @@ public:
          }
 #if SWS_WINDOW_PRESENT_HOOK
          {
-            int mode = g_window_present_mode.load();
-            if (ImGui::Combo("VR window Present (test)", &mode, "Game's\0Don't wait (sync interval 0)\0Skip (no mirror)\0\0"))
-            {
-               g_window_present_mode = mode;
-               VRDiagWrite(std::string("window Present test mode (panel): ") + WindowPresentModeName(mode));
-            }
-            if (ImGui::IsItemHovered())
-               ImGui::SetTooltip("Development: what the game's desktop window does in VR (it paces the game to the monitor).\n"
-                                 "Don't wait: presented with sync interval 0. Skip: not presented (it keeps its last image).\n"
-                                 "Only applied while in VR. Ctrl+Shift+M cycles it. Not saved.");
             const std::lock_guard lock(g_window_present_stats_mutex);
             ImGui::Text("Window Present (last call): %s, sync interval %u, flags 0x%X, %.2f ms inside DXGI, result 0x%08X", g_window_present_last_present1 ? "Present1" : "Present", g_window_present_last_sync,
                g_window_present_last_flags, g_window_present_last_ms, unsigned(g_window_present_last_hr));
