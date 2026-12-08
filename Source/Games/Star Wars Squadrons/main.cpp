@@ -49,10 +49,12 @@ namespace
    constexpr uint32_t kFinalResampleSDRHash = 0x1BA6FF72;   // 8 bit swapchain: saturate + sRGB encode
    constexpr uint32_t kFinalResampleScRGBHash = 0x9D90C83C; // fp16 swapchain (e.g. a TV with Windows HDR/advanced color): linear x1.25
    constexpr uint32_t kFinal1to1SDRHash = 0x852A74B4;       // render scale exactly 100% (e.g. supersampling 1.5x with Quality)
+   // Windowed mode: the final pass is a pixel shader draw into the swapchain (Luma_SWS_FinalComposite.hlsl's "main_ps")
+   constexpr uint32_t kFinalResamplePSSDRHash = 0x500ABCFD;
    // Luma_SWS_FinalComposite.hlsl's "output_mode" for a final pass permutation, or -1 if it isn't replicated
    int GetFinalPassOutputMode(uint32_t hash)
    {
-      if (hash == kFinalResampleSDRHash || hash == kFinal1to1SDRHash)
+      if (hash == kFinalResampleSDRHash || hash == kFinal1to1SDRHash || hash == kFinalResamplePSSDRHash)
          return 0;
       if (hash == kFinalResampleScRGBHash)
          return 1;
@@ -1052,12 +1054,16 @@ class StarWarsSquadrons final : public Game
    // the game's other bindings and constants:
    // - upscaling: it reads DLSS's output size tonemap (downsampled when supersampling, else loaded 1:1);
    // - supersampling in place: it downsamples the game's own (render size) tonemap.
-   static bool TryReplaceFinal(ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, uint32_t compute_hash, std::function<void()>* original_dispatch)
+   // "pixel": the windowed mode permutations, a pixel shader draw (same bindings and constants) instead of a dispatch
+   static bool TryReplaceFinal(ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, uint32_t compute_hash, std::function<void()>* original_dispatch, bool pixel = false)
    {
       if (original_dispatch == nullptr || !*original_dispatch)
          return false;
       ComPtr<ID3D11ShaderResourceView> main_srv;
-      context->CSGetShaderResources(0, 1, main_srv.put());
+      if (pixel)
+         context->PSGetShaderResources(0, 1, main_srv.put());
+      else
+         context->CSGetShaderResources(0, 1, main_srv.put());
       if (!main_srv)
          return false;
       ComPtr<ID3D11Resource> main_texture;
@@ -1081,20 +1087,38 @@ class StarWarsSquadrons final : public Game
          gd.final_upscaled = true; // done with this frame
          return false;
       }
-      ID3D11ComputeShader* final_cs = FindNativeCS(device_data, CompileTimeStringHash("SWS Final Composite CS"));
-      if (!final_cs || (upscaled && !gd.upscaled_tonemap_srv))
+      ID3D11ComputeShader* final_cs = pixel ? nullptr : FindNativeCS(device_data, CompileTimeStringHash("SWS Final Composite CS"));
+      ID3D11PixelShader* final_ps = nullptr;
+      if (pixel)
+      {
+         const auto it = device_data.native_pixel_shaders.find(CompileTimeStringHash("SWS Final Composite PS"));
+         final_ps = (it != device_data.native_pixel_shaders.end()) ? it->second.get() : nullptr;
+      }
+      if ((!final_cs && !final_ps) || (upscaled && !gd.upscaled_tonemap_srv))
          return false;
       const uint2 source_size = upscaled ? gd.upscale_output_size : gd.render_size;
       const uint32_t display_w = uint32_t(device_data.output_resolution.x), display_h = uint32_t(device_data.output_resolution.y);
       const bool resample = source_size.x != display_w || source_size.y != display_h;
 
       DrawStateStack<DrawStateStackType::Compute> compute_state;
-      compute_state.Cache(context, device_data.uav_max_count);
-      context->CSSetShader(final_cs, nullptr, 0);
+      DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
+      if (pixel)
+      {
+         graphics_state.Cache(context, device_data.uav_max_count);
+         context->PSSetShader(final_ps, nullptr, 0);
+      }
+      else
+      {
+         compute_state.Cache(context, device_data.uav_max_count);
+         context->CSSetShader(final_cs, nullptr, 0);
+      }
       if (upscaled)
       {
          ID3D11ShaderResourceView* upscaled_srv = gd.upscaled_tonemap_srv.get();
-         context->CSSetShaderResources(0, 1, &upscaled_srv);
+         if (pixel)
+            context->PSSetShaderResources(0, 1, &upscaled_srv);
+         else
+            context->CSSetShaderResources(0, 1, &upscaled_srv);
       }
       // b1: output mode, resample, source area (the game's constants stay on b0)
       if (!gd.final_cb)
@@ -1112,9 +1136,15 @@ class StarWarsSquadrons final : public Game
          memcpy(gd.final_cb_values, cb_values, sizeof(cb_values));
       }
       ID3D11Buffer* final_cb = gd.final_cb.get();
-      context->CSSetConstantBuffers(1, 1, &final_cb);
-      (*original_dispatch)(); // the game's own dispatch size (64x1 thread groups over the output)
-      compute_state.Restore(context);
+      if (pixel)
+         context->PSSetConstantBuffers(1, 1, &final_cb);
+      else
+         context->CSSetConstantBuffers(1, 1, &final_cb);
+      (*original_dispatch)(); // the game's own draw / dispatch size (64x1 thread groups over the output)
+      if (pixel)
+         graphics_state.Restore(context);
+      else
+         compute_state.Restore(context);
       gd.final_upscaled = true;
       if (upscaled)
          gd.frame_stats.finals_upscaled++;
@@ -1222,6 +1252,8 @@ public:
          ShaderDefinition{"Luma_SWS_ComposeUpscaled", reshade::api::pipeline_subobject_type::compute_shader});
       native_shaders_definitions.emplace(CompileTimeStringHash("SWS Final Composite CS"),
          ShaderDefinition{"Luma_SWS_FinalComposite", reshade::api::pipeline_subobject_type::compute_shader});
+      native_shaders_definitions.emplace(CompileTimeStringHash("SWS Final Composite PS"),
+         ShaderDefinition{"Luma_SWS_FinalComposite", reshade::api::pipeline_subobject_type::pixel_shader, nullptr, "main_ps"});
 
       reshade::register_event<reshade::addon_event::init_pipeline>(OnInitPipeline);
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
@@ -1270,6 +1302,11 @@ public:
             if (TryUpscaleTonemap(native_device, native_device_context, device_data, gd, original_draw_dispatch_func))
                return DrawOrDispatchOverrideType::Replaced;
          }
+         else if ((stages & reshade::api::shader_stage::pixel) != 0 && gd.tonemap_upscaled && !gd.final_upscaled)
+         {
+            if (TryReplaceFinal(native_device_context, device_data, gd, original_shader_hashes.pixel_shaders[0], original_draw_dispatch_func, true))
+               return DrawOrDispatchOverrideType::Replaced;
+         }
          else if ((stages & reshade::api::shader_stage::compute) != 0 && gd.tonemap_upscaled && !gd.final_upscaled)
          {
             if (TryReplaceFinal(native_device_context, device_data, gd, original_shader_hashes.compute_shaders[0], original_draw_dispatch_func))
@@ -1281,6 +1318,11 @@ public:
       {
          if ((stages & reshade::api::shader_stage::pixel) != 0 && !gd.tonemap_upscaled)
             TrackTonemap(native_device_context, gd);
+         else if ((stages & reshade::api::shader_stage::pixel) != 0 && gd.tonemap_upscaled && !gd.final_upscaled)
+         {
+            if (TryReplaceFinal(native_device_context, device_data, gd, original_shader_hashes.pixel_shaders[0], original_draw_dispatch_func, true))
+               return DrawOrDispatchOverrideType::Replaced;
+         }
          else if ((stages & reshade::api::shader_stage::compute) != 0 && gd.tonemap_upscaled && !gd.final_upscaled)
          {
             if (TryReplaceFinal(native_device_context, device_data, gd, original_shader_hashes.compute_shaders[0], original_draw_dispatch_func))

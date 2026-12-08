@@ -6,9 +6,12 @@
 // from its bytecode (SDR and scRGB output permutations): same constant buffer ("Constants"), same UI overlay, LUT and samplers as bound by
 // the game; only the scene input (t0) is Luma's output resolution tonemap. Feature toggles (UI distortion, chromostereopsis,
 // scanlines, color blindness filters, watermark) stay driven by the game's constants.
+// Two entry points: "main" replaces the compute permutations (fullscreen), "main_ps" the pixel shader ones (windowed mode,
+// e.g. PS 500ABCFD: same logic, plus an optional 3D display mapping LUT instead of the PQ -> linear one).
 Texture2D<float4> g_mainTexture : register(t0);       // Luma: output resolution tonemapped scene
 Texture2D<float4> g_overlayTexture : register(t1);    // UI
 Texture1D<float4> g_pqToLinearTexture : register(t2);
+Texture3D<float4> g_displayMappingLut : register(t9);  // pixel shader permutations only (dynamic branch flag 2)
 Texture2D<float4> g_distortionTexture : register(t10);
 Texture2D<float4> g_watermarkTexture : register(t12);
 SamplerState g_linearSampler : register(s1);
@@ -95,23 +98,28 @@ float3 DecodeSRGB(float3 c)
    return (0.04045 >= c) ? lo : hi;
 }
 
-[numthreads(64, 1, 1)]
-void main(uint2 tid : SV_DispatchThreadID)
+// The game's composition (scene + UI + accessibility filters), before the output encoding. "pixel" is the output pixel,
+// "uv" its centre in normalized output coordinates.
+float3 Compose(uint2 tid, float2 uv, bool display_mapping)
 {
-   const float2 pos = float2(tid) + 0.5;
-   const float2 uv = pos * cb0[1].zw;
-
    // The game point-samples its 1:1 main texture at the pixel centre: an exact load
    float3 main_color;
    [branch] if (resample != 0)
       main_color = DownsampleMain(tid);
    else
       main_color = g_mainTexture.Load(int3(tid, 0)).rgb;
-   main_color *= cb0[2].x;
+   main_color = max(main_color, 0.0) * cb0[2].x;
    float3 color;
-   color.r = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.r, 0).x;
-   color.g = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.g, 0).x;
-   color.b = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.b, 0).x;
+   [branch] if (display_mapping && (asuint(cb0[7].x) & 2u) != 0)
+   {
+      color = g_displayMappingLut.SampleLevel(g_linearSampler, main_color * 0.96875 + 0.015625, 0).rgb;
+   }
+   else
+   {
+      color.r = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.r, 0).x;
+      color.g = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.g, 0).x;
+      color.b = g_pqToLinearTexture.SampleLevel(g_linearSampler, main_color.b, 0).x;
+   }
 
    const bool has_overlay = 0.0 < cb0[2].y;
    float overlay_u = uv.x;
@@ -194,15 +202,34 @@ void main(uint2 tid : SV_DispatchThreadID)
       color = DecodeSRGB(s * (1.0 - a) + a * rgb);
    }
 
+   return color;
+}
+
+float4 EncodeOutput(float3 color)
+{
+   float4 result;
    [branch] if (output_mode == 1)
    {
-      g_output[tid] = float4(color * 1.25, 1.0);
+      result = float4(color * 1.25, 1.0);
    }
    else
    {
       color = saturate(color);
       const float3 lo = color * 12.92;
       const float3 hi = exp(log(color) * (1.0 / 2.4)) * 1.055 - 0.055;
-      g_output[tid] = float4((0.003131 >= color) ? lo : hi, 1.0);
+      result = float4((0.003131 >= color) ? lo : hi, 1.0);
    }
+   return result;
+}
+
+[numthreads(64, 1, 1)]
+void main(uint2 tid : SV_DispatchThreadID)
+{
+   const float2 uv = (float2(tid) + 0.5) * cb0[1].zw;
+   g_output[tid] = EncodeOutput(Compose(tid, uv, false));
+}
+
+float4 main_ps(float4 position : SV_Position, float2 uv : TEXCOORD0) : SV_Target
+{
+   return EncodeOutput(Compose(uint2(position.xy), uv, true));
 }
