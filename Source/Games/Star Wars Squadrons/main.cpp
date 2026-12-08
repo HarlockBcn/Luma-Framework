@@ -44,7 +44,7 @@ namespace
 {
    constexpr const char* kModDisplayName = "Star Wars Squadrons DLSS Mod";
    constexpr const char* kModAuthor = "Harlock";
-   constexpr const char* kModWebsite = "https://github.com/HarlockBcn/swsquadrons_dlss_mod";
+   constexpr const char* kModWebsite = "https://github.com/HarlockBcn/swsquadrons-dlss-mod";
 
    // The game's final pass (scene + UI -> swapchain) in its "resample" SDR permutation, used when the render scale is below
    // 100%. Luma_SWS_FinalComposite.hlsl is a transcription of its 1:1 counterpart: other permutations (e.g. HDR output) keep
