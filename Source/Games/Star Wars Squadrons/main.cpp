@@ -165,6 +165,7 @@ namespace
    }
 
    // ---- VR diagnostics file (SWS_VRDiag.txt in the game folder, rewritten every session once VR shows up) ----
+   // The previous session's file is kept as SWS_VRDiag_prev.txt, so two sessions can be compared.
    bool g_vr_diag_started = false;
    void VRDiagWrite(const std::string& line)
    {
@@ -172,6 +173,8 @@ namespace
       return;
 #endif
       const std::filesystem::path path = GameFolderFile(L"SWS_VRDiag.txt");
+      if (!g_vr_diag_started)
+         MoveFileExW(path.c_str(), GameFolderFile(L"SWS_VRDiag_prev.txt").c_str(), MOVEFILE_REPLACE_EXISTING);
       if (FILE* file = _wfopen(path.c_str(), g_vr_diag_started ? L"ab" : L"wb"))
       {
          g_vr_diag_started = true;
@@ -772,7 +775,10 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       ComPtr<ID3D11Query> disjoint;
       ComPtr<ID3D11Query> start[2];
       ComPtr<ID3D11Query> end[2];
+      ComPtr<ID3D11Query> frame_start; // the frame's first draw/dispatch
+      ComPtr<ID3D11Query> frame_end;   // the present
       bool used[2] = {};
+      bool frame_started = false;
       bool began = false;   // the disjoint query is open (this frame)
       bool pending = false; // ended, waiting for the results
    };
@@ -785,6 +791,12 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    float dlss_gpu_ms_window_max[2] = {}; // since the last VR diagnostics window
    float dlss_gpu_ms_window_sum[2] = {};
    uint32_t dlss_gpu_window_count[2] = {};
+   // The whole frame on the GPU: from the frame's first draw/dispatch to the present (see "GpuTimerFrameStart")
+   bool gpu_frame_timer_armed = false; // this frame's start is recorded (or can't be): skip the check until the present
+   float gpu_frame_ms_avg = 0.f;
+   float gpu_frame_ms_window_max = 0.f;
+   float gpu_frame_ms_window_sum = 0.f;
+   uint32_t gpu_frame_window_count = 0;
 
    // ---- VR diagnostics (ReShade's OpenVR compositor hook, when it is there) ----
    // ReShade wraps "IVRCompositor::Submit" in a swapchain without a window, presented once per eye submit
@@ -1135,6 +1147,7 @@ class StarWarsSquadrons final : public Game
          desc.Query = D3D11_QUERY_TIMESTAMP;
          for (int i = 0; i < 2 && ok; ++i)
             ok = SUCCEEDED(device->CreateQuery(&desc, frame.start[i].put())) && SUCCEEDED(device->CreateQuery(&desc, frame.end[i].put()));
+         ok = ok && SUCCEEDED(device->CreateQuery(&desc, frame.frame_start.put())) && SUCCEEDED(device->CreateQuery(&desc, frame.frame_end.put()));
          if (!ok)
          {
             gd.gpu_timer_failed = true;
@@ -1157,6 +1170,22 @@ class StarWarsSquadrons final : public Game
       context->End(frame->start[slot].get());
    }
 
+   // At the frame's first draw/dispatch on the immediate context (the game records nothing on deferred contexts): the
+   // start of the whole frame's GPU time, which ends at the present. It spans the frame's GPU work, plus any gaps where
+   // the GPU waited for the CPU to submit more (CPU bound) or was preempted (the VR compositor), but not the wait between
+   // frames (the present, OpenVR's pacing).
+   static void GpuTimerFrameStart(ID3D11Device* device, ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd)
+   {
+      gd.gpu_frame_timer_armed = true;
+      auto* frame = GpuTimerCurrent(device, gd);
+      if (!frame || frame->began)
+         return;
+      context->Begin(frame->disjoint.get());
+      frame->began = true;
+      context->End(frame->frame_start.get());
+      frame->frame_started = true;
+   }
+
    static void GpuTimerEnd(ID3D11Device* device, ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd, int slot)
    {
       auto* frame = GpuTimerCurrent(device, gd);
@@ -1169,9 +1198,12 @@ class StarWarsSquadrons final : public Game
    // At the present: closes this frame's timing, then collects whatever earlier frames have ready (never waits)
    static void GpuTimerEndFrame(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd)
    {
+      gd.gpu_frame_timer_armed = false;
       auto& current = gd.gpu_timer_frames[gd.gpu_timer_index];
       if (current.began)
       {
+         if (current.frame_started)
+            context->End(current.frame_end.get());
          context->End(current.disjoint.get());
          current.began = false;
          current.pending = true;
@@ -1202,6 +1234,20 @@ class StarWarsSquadrons final : public Game
                gd.dlss_gpu_window_count[slot]++;
             }
             frame.used[slot] = false;
+         }
+         if (frame.frame_started)
+         {
+            UINT64 start = 0, end = 0;
+            if (!disjoint.Disjoint && disjoint.Frequency > 0 && context->GetData(frame.frame_start.get(), &start, sizeof(start), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK &&
+                context->GetData(frame.frame_end.get(), &end, sizeof(end), D3D11_ASYNC_GETDATA_DONOTFLUSH) == S_OK && end >= start)
+            {
+               const float ms = float(double(end - start) * 1000.0 / double(disjoint.Frequency));
+               gd.gpu_frame_ms_avg = gd.gpu_frame_ms_avg > 0.f ? gd.gpu_frame_ms_avg + (ms - gd.gpu_frame_ms_avg) * 0.05f : ms;
+               gd.gpu_frame_ms_window_max = (std::max)(gd.gpu_frame_ms_window_max, ms);
+               gd.gpu_frame_ms_window_sum += ms;
+               gd.gpu_frame_window_count++;
+            }
+            frame.frame_started = false;
          }
          frame.pending = false;
       }
@@ -2522,6 +2568,16 @@ class StarWarsSquadrons final : public Game
       gd.present_block_ms_sum = gd.present_block_ms_max = 0.0;
       gd.frame_interval_ms_sum = gd.frame_interval_ms_max = 0.0;
       gd.present_block_count = gd.frame_interval_count = 0;
+      // The whole frame's GPU time over this window (first draw/dispatch to the present)
+      if (gd.gpu_frame_window_count > 0)
+      {
+         char part[128];
+         snprintf(part, sizeof(part), "\r\n      GPU frame %.2f ms avg, %.2f ms max (first draw to present)", gd.gpu_frame_ms_window_sum / float(gd.gpu_frame_window_count), gd.gpu_frame_ms_window_max);
+         text += part;
+         gd.gpu_frame_ms_window_sum = 0.f;
+         gd.gpu_frame_ms_window_max = 0.f;
+         gd.gpu_frame_window_count = 0;
+      }
       // The DLSS GPU time over this window (per eye)
       for (int slot = 0; slot < 2; ++slot)
       {
@@ -2848,6 +2904,9 @@ public:
          return DrawOrDispatchOverrideType::None;
       auto& gd = GetGameDeviceData(device_data);
 
+      if (!gd.gpu_frame_timer_armed && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+         GpuTimerFrameStart(native_device, native_device_context, gd);
+
       // A pending post-TAA snapshot is taken before anything but another draw into the same scene
       if (gd.post_copy_pending && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
       {
@@ -3137,6 +3196,16 @@ public:
       }
       else if (gd.gpu_timer_failed)
          ImGui::TextDisabled("DLSS GPU time: unavailable (timestamp queries failed)");
+      // The whole frame's GPU time (with or without DLSS), to compare settings
+      if (gd.gpu_frame_ms_avg > 0.f && !gd.gpu_timer_failed)
+      {
+         ImGui::Text("GPU frame time: %.2f ms", gd.gpu_frame_ms_avg);
+         if (ImGui::IsItemHovered())
+            ImGui::SetTooltip("GPU time of the whole frame, from its first draw to the present (about the last second), with or without DLSS:\n"
+                              "use it to compare settings in the same scene. It doesn't include the wait for the display or the headset,\n"
+                              "but it does include moments where the GPU waits for the CPU or the VR compositor interrupts it.\n"
+                              "At 60 fps a frame has 16.7 ms in total, at 90 fps 11.1 ms.");
+      }
 
       ImGui::SliderFloat("Sharpness", &g_sharpness, 0.f, kMaxSharpness, "%.2f");
       if (ImGui::IsItemDeactivatedAfterEdit())
