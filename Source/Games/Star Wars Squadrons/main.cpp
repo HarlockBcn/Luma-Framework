@@ -105,6 +105,13 @@ namespace
    bool g_flat_dlss_off = false;
    bool g_vr_dlss_off = false;
    float RoundSuperSampling(float value) { return std::round(std::clamp(value, 1.0f, kMaxSuperSampling) * 10.0f) / 10.0f; }
+   // VR resolution factor (SWS_VRResolutionFactor, per axis): DLSS's VR target is the runtime's recommended eye size x this
+   // factor (a runtime like Virtual Desktop through SteamVR can't raise its own). The configurator sets the game's VR render
+   // scale to factor x the VR mode's ratio. Read at start: the side-by-side texture is sized once, when the game creates it.
+   constexpr float kMaxVRResolutionFactor = 3.0f;
+   constexpr uint32_t kMaxTextureSize = 16384; // D3D11's 2D texture limit: the side-by-side texture is 2 eyes wide
+   float g_vr_resolution_factor = 1.0f;
+   float RoundVRResolutionFactor(float value) { return std::round(std::clamp(value, 1.0f, kMaxVRResolutionFactor) * 10.0f) / 10.0f; }
    // Dev: isolates the upscaling stages (0 normal, 1 DLSS only without the post-TAA draws, 2 the game's scene upsampled)
    int g_upscale_debug_mode = 0;
 
@@ -747,7 +754,9 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    // stretches them). With DLSS, each eye is upscaled to the recommended size ("vr_target_size"): the eye's tonemap and UI
    // are re-run at that size into our own eye images, and the game's side-by-side texture (the one it submits, with
    // relative bounds) is created at that size too, so the composition draws our eye images into it.
-   std::atomic<uint32_t> vr_target_w = 0, vr_target_h = 0; // the runtime's recommended eye size (0: unknown)
+   std::atomic<uint32_t> vr_target_w = 0, vr_target_h = 0; // DLSS's VR target: the runtime's recommended eye size x the VR resolution factor (0: unknown)
+   uint32_t vr_recommended_w = 0, vr_recommended_h = 0;    // the runtime's recommended eye size
+   float vr_target_factor = 1.0f;                          // the factor applied (the setting, lowered if the texture limit requires it)
    uint64_t vr_target_query_tick = 0;
    std::mutex vr_sbs_mutex;
    std::unordered_set<uint64_t> vr_sbs_textures; // side-by-side textures created enlarged (handles)
@@ -2243,8 +2252,13 @@ class StarWarsSquadrons final : public Game
       uint32_t w = 0, h = 0;
       if (QueryVRRecommendedSize(w, h))
       {
-         gd.vr_target_w = w;
-         gd.vr_target_h = h;
+         // x the VR resolution factor, within the texture limit (the side-by-side texture is twice an eye wide)
+         const float factor = (std::min)({g_vr_resolution_factor, float(kMaxTextureSize / 2) / float(w), float(kMaxTextureSize) / float(h)});
+         gd.vr_recommended_w = w;
+         gd.vr_recommended_h = h;
+         gd.vr_target_factor = (std::max)(factor, 1.0f);
+         gd.vr_target_w = (std::min)(uint32_t(std::lround(w * gd.vr_target_factor)), kMaxTextureSize / 2);
+         gd.vr_target_h = (std::min)(uint32_t(std::lround(h * gd.vr_target_factor)), kMaxTextureSize);
       }
    }
 
@@ -2530,9 +2544,9 @@ class StarWarsSquadrons final : public Game
             sbs_count = gd.vr_sbs_textures.size();
          }
          const auto& ls = gd.last_frame_stats;
-         char up[320];
-         snprintf(up, sizeof(up), "\r\n      VR target %ux%u, side-by-side enlarged %zu (%ux%u -> %ux%u); last frame: DLSS upscaled %u, post-TAA %u, tonemaps %u, UI %u (fallbacks %u, unknown PS %08X), compositions %u (with DLSS %u), incomplete %u",
-            gd.vr_target_w.load(), gd.vr_target_h.load(), sbs_count, sbs_game.x, sbs_game.y, sbs.x, sbs.y, ls.upscaled_draws, ls.post_taa_draws, ls.vr_eyes_upscaled, ls.vr_ui_upscaled, ls.vr_ui_fallbacks,
+         char up[400];
+         snprintf(up, sizeof(up), "\r\n      VR target %ux%u (recommended %ux%u x %.2f), side-by-side enlarged %zu (%ux%u -> %ux%u); last frame: DLSS upscaled %u, post-TAA %u, tonemaps %u, UI %u (fallbacks %u, unknown PS %08X), compositions %u (with DLSS %u), incomplete %u",
+            gd.vr_target_w.load(), gd.vr_target_h.load(), gd.vr_recommended_w, gd.vr_recommended_h, gd.vr_target_factor, sbs_count, sbs_game.x, sbs_game.y, sbs.x, sbs.y, ls.upscaled_draws, ls.post_taa_draws, ls.vr_eyes_upscaled, ls.vr_ui_upscaled, ls.vr_ui_fallbacks,
             gd.vr_unknown_eye_draw_ps, ls.vr_compositions, ls.vr_compositions_upscaled, ls.upscale_incomplete);
          text += up;
       }
@@ -3110,6 +3124,8 @@ public:
       reshade::get_config_value(nullptr, NAME, "SWS_DebugOverlay", g_debug_overlay);
       reshade::get_config_value(nullptr, NAME, "SWS_SuperSampling", g_super_sampling);
       g_super_sampling = RoundSuperSampling(g_super_sampling);
+      reshade::get_config_value(nullptr, NAME, "SWS_VRResolutionFactor", g_vr_resolution_factor);
+      g_vr_resolution_factor = RoundVRResolutionFactor(g_vr_resolution_factor);
       int flat_mode = 0, vr_mode = 0;
       reshade::get_config_value(nullptr, NAME, "SWS_QualityMode", flat_mode);
       reshade::get_config_value(nullptr, NAME, "SWS_VRQualityMode", vr_mode);
@@ -3179,6 +3195,15 @@ public:
                            "Changing it here keeps the game's render resolution, so it changes the DLSS ratio, not the render cost.\n"
                            "To keep the quality mode's ratio, set it in the configurator (it also sets the game's Resolution Scale).");
       DrawResetButton(g_super_sampling, 1.0f, "SWS_SuperSampling");
+      // VR resolution factor: set in the configurator (with the game's VR render scale), applied when VR starts
+      if (gd.vr_recommended_w > 0)
+         ImGui::Text("VR resolution: headset %ux%u x %.1f = %ux%u per eye (DLSS output)", gd.vr_recommended_w, gd.vr_recommended_h, gd.vr_target_factor, gd.vr_target_w.load(), gd.vr_target_h.load());
+      else
+         ImGui::Text("VR resolution factor: %.1fx", g_vr_resolution_factor);
+      if (ImGui::IsItemHovered())
+         ImGui::SetTooltip("DLSS's output in VR: the headset's recommended eye resolution (from the VR runtime) x the factor.\n"
+                           "Set it in the configurator, which also sets the game's VR render scale to match; it applies when the game starts.\n"
+                           "Limited so that both eyes fit in one texture (16384 pixels wide).");
       if (gd.last_dlss_output_size.x > 0 && s.sr_draws > 0)
          ImGui::Text("DLSS: %ux%u -> %ux%u (ratio %.0f%%), display %ux%u", uint32_t(device_data.render_resolution.x), uint32_t(device_data.render_resolution.y), gd.last_dlss_output_size.x, gd.last_dlss_output_size.y,
             100.f * device_data.render_resolution.x / float(gd.last_dlss_output_size.x), uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
