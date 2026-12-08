@@ -25,6 +25,9 @@
 #define AVOID_INPUT_LOSS 1
 
 #define GEOMETRY_SHADER_SUPPORT 0
+// The mod doesn't upgrade the swapchain, so it is left as the game creates it: forcing the flip model (and blocking
+// exclusive fullscreen, see "prevent_fullscreen_state") makes the game quit at boot in fullscreen with HDR (fp16 swapchain)
+#define DISABLE_SWAPCHAIN_FLIP_MODEL 1
 // We re-issue the native resolve ourselves before DLSS: Core only provides "original_draw_dispatch_func" outside of
 // development builds with this set.
 #define ENABLE_POST_DRAW_DISPATCH_CALLBACK 1
@@ -1563,6 +1566,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserv
       // Core's display composition (HDR encoding, gamma correction, UI composition) is meant for upgraded swapchains: on
       // the game's 8 bit SDR one it would only alter the image (and asserts on the format)
       force_disable_display_composition = true;
+      // Exclusive fullscreen stays the game's choice (Frostbite quits when its fullscreen request is denied)
+      prevent_fullscreen_state = false;
       // Lets Core override the game's samplers (mip LOD bias while DLSS runs, see "SWS_LodBias"). Boot time only.
       enable_samplers_upgrade = true;
       // Only material textures: shadow map (comparison) sampling must keep its original bias
