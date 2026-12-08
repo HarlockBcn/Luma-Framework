@@ -459,7 +459,9 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    RingRec rings[kMaxRings] = {};
    int ring_count = 0;
    // Small DISCARD-mapped CBs: copied at unmap, keyed by handle
-   std::unordered_map<uint64_t, std::array<uint8_t, kTaaCbSize>> small_cb_shadows;
+   std::unordered_map<uint64_t, std::vector<uint8_t>> small_cb_shadows;
+   // Other small DISCARD-mapped CBs whose contents we need (e.g. VR's UI constants), shadowed once asked for
+   std::unordered_set<uint64_t> wanted_cb_handles;
 
    ID3D11DeviceContext1* immediate_context1 = nullptr; // non-owning
 
@@ -528,6 +530,7 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       uint32_t vr_eye_draws = 0; // DLSS draws on VR eyes
       uint32_t vr_eyes_upscaled = 0;   // eyes whose tonemap was re-run at the target size
       uint32_t vr_ui_upscaled = 0;     // UI draws re-run into our eye images
+      uint32_t vr_ui_fallbacks = 0;    // eyes left to the game's image (UI constants unreadable or an unknown draw)
       uint32_t vr_compositions = 0;    // side-by-side composition draws re-issued (enlarged texture)
       uint32_t vr_compositions_upscaled = 0; // ... with our eye image
    };
@@ -597,6 +600,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    DXGI_FORMAT vr_eye_image_rtv_format[2] = {};
    DXGI_FORMAT vr_eye_image_srv_format[2] = {};
    bool vr_eye_ready[2] = {}; // this frame: our eye image holds the upscaled tonemap (+ UI)
+   ComPtr<ID3D11Buffer> vr_ui_cb; // the UI's constants with the target size's inverse texel size
+   uint32_t vr_unknown_eye_draw_ps = 0; // last pixel shader drawing into an eye image we can't re-run at the target size
 
    // ---- GPU time of the mod's DLSS work (DLSS + the copy/RCAS pass), per view: 0 = flat or first eye, 1 = second eye ----
    // Timestamp queries in a small ring of frames, read back without stalling a few frames later.
@@ -694,6 +699,7 @@ class StarWarsSquadrons final : public Game
    {
       uint64_t handle;
       const uint8_t* data;
+      uint32_t size;
    };
    static inline thread_local PendingMap tls_pending_maps[8] = {};
    static inline thread_local int tls_pending_count = 0;
@@ -736,10 +742,17 @@ class StarWarsSquadrons final : public Game
          return;
       }
 
-      // Small per-pass CB of exactly the resolve's size: copy its contents when the game unmaps it
-      if (discard && bd.ByteWidth == kTaaCbSize && tls_pending_count < int(std::size(tls_pending_maps)))
+      // Small per-pass CB of exactly the resolve's size, or one we asked for: copy its contents when the game unmaps it
+      if (discard && tls_pending_count < int(std::size(tls_pending_maps)))
       {
-         tls_pending_maps[tls_pending_count++] = {resource.handle, static_cast<const uint8_t*>(*data)};
+         bool wanted = bd.ByteWidth == kTaaCbSize;
+         if (!wanted && bd.ByteWidth <= 1024)
+         {
+            const std::shared_lock lock(gd.cb_mutex);
+            wanted = gd.wanted_cb_handles.contains(resource.handle);
+         }
+         if (wanted)
+            tls_pending_maps[tls_pending_count++] = {resource.handle, static_cast<const uint8_t*>(*data), bd.ByteWidth};
       }
    }
 
@@ -755,10 +768,9 @@ class StarWarsSquadrons final : public Game
          if (device_data == nullptr || !device_data->game)
             return;
          auto& gd = GetGameDeviceData(*device_data);
-         std::array<uint8_t, kTaaCbSize> copy;
-         memcpy(copy.data(), pending.data, kTaaCbSize);
+         std::vector<uint8_t> copy(pending.data, pending.data + pending.size);
          const std::unique_lock lock(gd.cb_mutex);
-         gd.small_cb_shadows[resource.handle] = copy;
+         gd.small_cb_shadows[resource.handle] = std::move(copy);
          return;
       }
    }
@@ -779,6 +791,7 @@ class StarWarsSquadrons final : public Game
          }
       }
       gd.small_cb_shadows.erase(resource.handle);
+      gd.wanted_cb_handles.erase(resource.handle);
       {
          const std::lock_guard lock_sbs(gd.vr_sbs_mutex);
          gd.vr_sbs_textures.erase(resource.handle);
@@ -819,13 +832,63 @@ class StarWarsSquadrons final : public Game
       }
       if (first_constant == 0)
       {
-         if (const auto it = gd.small_cb_shadows.find(handle); it != gd.small_cb_shadows.end())
+         if (const auto it = gd.small_cb_shadows.find(handle); it != gd.small_cb_shadows.end() && it->second.size() >= kTaaCbSize)
          {
             memcpy(out, it->second.data(), kTaaCbSize);
             return "discard";
          }
       }
       return nullptr;
+   }
+
+   // The pixel shader's constant buffer "slot" as bound at this draw, "size" bytes into "out" (from a CB ring or a small
+   // DISCARD-mapped CB's shadow). If it can't be read yet, the CB is shadowed from its next map on (false until then).
+   static bool ReadPSConstants(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd, UINT slot, uint8_t* out, uint32_t size)
+   {
+      if (!gd.immediate_context1)
+      {
+         ComPtr<ID3D11DeviceContext1> context1;
+         if (SUCCEEDED(context->QueryInterface(context1.put())))
+            gd.immediate_context1 = context1.get();
+      }
+      ID3D11Buffer* cb = nullptr;
+      UINT first_constant = 0, num_constants = 0;
+      if (gd.immediate_context1)
+         gd.immediate_context1->PSGetConstantBuffers1(slot, 1, &cb, &first_constant, &num_constants);
+      else
+         context->PSGetConstantBuffers(slot, 1, &cb);
+      if (!cb)
+         return false;
+      D3D11_BUFFER_DESC bd = {};
+      cb->GetDesc(&bd);
+      const uint64_t handle = reinterpret_cast<uint64_t>(cb);
+      cb->Release(); // only the handle is needed
+      const uint64_t byte_offset = uint64_t(first_constant) * 16u;
+      {
+         const std::shared_lock lock(gd.cb_mutex);
+         for (int i = 0; i < gd.ring_count; ++i)
+         {
+            const auto& ring = gd.rings[i];
+            if (ring.handle != handle || ring.data == nullptr || byte_offset + size > ring.size)
+               continue;
+            memcpy(out, ring.data + byte_offset, size);
+            return true;
+         }
+         if (first_constant == 0)
+         {
+            if (const auto it = gd.small_cb_shadows.find(handle); it != gd.small_cb_shadows.end() && it->second.size() >= size)
+            {
+               memcpy(out, it->second.data(), size);
+               return true;
+            }
+         }
+      }
+      if (bd.Usage == D3D11_USAGE_DYNAMIC && bd.ByteWidth <= 1024 && bd.ByteWidth >= size)
+      {
+         const std::unique_lock lock(gd.cb_mutex);
+         gd.wanted_cb_handles.insert(handle);
+      }
+      return false;
    }
 
    // Records a resolve for the VR detection (see "FrameResolve"). Returns its eye (0 or 1) in VR mode, -1 otherwise.
@@ -1804,8 +1867,15 @@ class StarWarsSquadrons final : public Game
       return true;
    }
 
-   // Draws into the game's eye image after its tonemap (the UI): again into our eye image, at the target size
-   static bool TryVRUpscaleUI(ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
+   // VR's UI (menus and HUD projected on a cylinder, "PS 1C01D3DF"): its position comes from SV_Position x the inverse
+   // texel size in its constants ("g_invTexSizeX/Y", cb0 at 44 and 48), the game's eye render size
+   static constexpr uint32_t kVRUIPixelShader = 0x1C01D3DF;
+   static constexpr uint32_t kVRUIConstantsSize = 176;
+   static constexpr uint32_t kVRUIInvTexSizeOffset = 44;
+
+   // Draws into the game's eye image after its tonemap (the UI): again into our eye image, at the target size. Only draws
+   // whose resolution dependence is known are re-run; any other one leaves the eye to the game's image this frame.
+   static bool TryVRUpscaleUI(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, uint32_t ps_hash, std::function<void()>* original_draw)
    {
       const int eye = gd.vr_up_eye;
       if (original_draw == nullptr || !*original_draw || eye < 0 || !gd.vr_eye_ready[eye])
@@ -1813,15 +1883,56 @@ class StarWarsSquadrons final : public Game
       ComPtr<ID3D11RenderTargetView> rtv;
       ComPtr<ID3D11DepthStencilView> dsv;
       context->OMGetRenderTargets(1, rtv.put(), dsv.put());
-      if (!rtv || dsv) // a render size depth buffer can't go with our target
+      if (!rtv)
          return false;
       ComPtr<ID3D11Resource> target;
       rtv->GetResource(target.put());
       if (target.get() != gd.vr_game_eye_image[eye].get())
          return false;
+
+      // The UI's constants, with the target size's inverse texel size
+      bool constants_ok = false;
+      if (ps_hash == kVRUIPixelShader && !dsv)
+      {
+         uint8_t constants[kVRUIConstantsSize];
+         if (ReadPSConstants(context, gd, 0, constants, kVRUIConstantsSize))
+         {
+            float inv_size[2];
+            memcpy(inv_size, constants + kVRUIInvTexSizeOffset, sizeof(inv_size));
+            // Sanity: they are the render size's
+            const bool expected = std::fabs(inv_size[0] * float(gd.render_size.x) - 1.f) < 0.02f && std::fabs(inv_size[1] * float(gd.render_size.y) - 1.f) < 0.02f;
+            if (expected)
+            {
+               inv_size[0] = 1.f / float(gd.upscale_output_size.x);
+               inv_size[1] = 1.f / float(gd.upscale_output_size.y);
+               memcpy(constants + kVRUIInvTexSizeOffset, inv_size, sizeof(inv_size));
+               if (!gd.vr_ui_cb)
+               {
+                  const CD3D11_BUFFER_DESC cb_desc(kVRUIConstantsSize, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT);
+                  native_device->CreateBuffer(&cb_desc, nullptr, gd.vr_ui_cb.put());
+               }
+               if (gd.vr_ui_cb)
+               {
+                  context->UpdateSubresource(gd.vr_ui_cb.get(), 0, nullptr, constants, 0, 0);
+                  constants_ok = true;
+               }
+            }
+         }
+      }
       (*original_draw)();
+      if (!constants_ok)
+      {
+         // Not re-runnable: the composition uses the game's own eye image this frame (stretched), never a broken one
+         gd.vr_eye_ready[eye] = false;
+         if (ps_hash != kVRUIPixelShader)
+            gd.vr_unknown_eye_draw_ps = ps_hash;
+         gd.frame_stats.vr_ui_fallbacks++;
+         return true;
+      }
       DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
       graphics_state.Cache(context, device_data.uav_max_count);
+      ID3D11Buffer* cb = gd.vr_ui_cb.get();
+      context->PSSetConstantBuffers(0, 1, &cb);
       ID3D11RenderTargetView* target_view = gd.vr_eye_image_rtv[eye].get();
       context->OMSetRenderTargets(1, &target_view, nullptr);
       SetViewportFullscreen(context, gd.upscale_output_size);
@@ -2164,9 +2275,9 @@ class StarWarsSquadrons final : public Game
          }
          const auto& ls = gd.last_frame_stats;
          char up[320];
-         snprintf(up, sizeof(up), "\r\n      VR target %ux%u, side-by-side enlarged %zu (%ux%u -> %ux%u); last frame: DLSS upscaled %u, post-TAA %u, tonemaps %u, UI %u, compositions %u (with DLSS %u), incomplete %u",
-            gd.vr_target_w.load(), gd.vr_target_h.load(), sbs_count, sbs_game.x, sbs_game.y, sbs.x, sbs.y, ls.upscaled_draws, ls.post_taa_draws, ls.vr_eyes_upscaled, ls.vr_ui_upscaled, ls.vr_compositions,
-            ls.vr_compositions_upscaled, ls.upscale_incomplete);
+         snprintf(up, sizeof(up), "\r\n      VR target %ux%u, side-by-side enlarged %zu (%ux%u -> %ux%u); last frame: DLSS upscaled %u, post-TAA %u, tonemaps %u, UI %u (fallbacks %u, unknown PS %08X), compositions %u (with DLSS %u), incomplete %u",
+            gd.vr_target_w.load(), gd.vr_target_h.load(), sbs_count, sbs_game.x, sbs_game.y, sbs.x, sbs.y, ls.upscaled_draws, ls.post_taa_draws, ls.vr_eyes_upscaled, ls.vr_ui_upscaled, ls.vr_ui_fallbacks,
+            gd.vr_unknown_eye_draw_ps, ls.vr_compositions, ls.vr_compositions_upscaled, ls.upscale_incomplete);
          text += up;
       }
       // Frame pacing: the window's Present (a mirror in VR) blocking means it waits for the monitor
@@ -2519,7 +2630,7 @@ public:
                if (TryVRUpscaleTonemap(native_device, native_device_context, device_data, gd, original_draw_dispatch_func))
                   return DrawOrDispatchOverrideType::Replaced;
             }
-            else if (TryVRUpscaleUI(native_device_context, device_data, gd, original_draw_dispatch_func))
+            else if (TryVRUpscaleUI(native_device, native_device_context, device_data, gd, original_shader_hashes.pixel_shaders[0], original_draw_dispatch_func))
             {
                return DrawOrDispatchOverrideType::Replaced;
             }
