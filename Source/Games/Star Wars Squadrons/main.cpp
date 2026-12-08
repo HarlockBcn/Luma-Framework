@@ -501,7 +501,8 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       uint32_t finals_downsampled = 0;
       uint32_t upscale_incomplete = 0;
       uint32_t post_taa_draws = 0;
-      uint32_t taa_vr = 0; // resolves seen while VR is active (left native)
+      uint32_t taa_vr = 0;      // resolves recognized as VR eyes
+      uint32_t vr_eye_draws = 0; // DLSS draws on VR eyes
    };
    Stats frame_stats;      // being accumulated this frame
    Stats last_frame_stats; // shown
@@ -520,7 +521,33 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    int jitter_history_count = 0;
    int jitter_history_next = 0;
 
-   // ---- VR (OpenVR through ReShade's compositor hook; phase 1: diagnostics only, DLSS stays off) ----
+   // ---- VR mode, detected from the TAA resolves themselves ----
+   // ReShade's VR hook doesn't survive the game restarting OpenVR within a session, so VR is recognized by its rendering:
+   // two resolves per frame (one per eye, rendered one after the other into the same textures) of the same area, from
+   // two cameras about an IPD apart. The desktop window still presents once per frame, which delimits the frames.
+   struct FrameResolve
+   {
+      uint2 area = {0, 0};
+      float camera[3] = {};
+      bool camera_ok = false;
+   };
+   static constexpr int kMaxFrameResolves = 4;
+   FrameResolve frame_resolves[kMaxFrameResolves]; // this frame's (immediate context, readable constants)
+   int frame_resolve_count = 0;
+   int vr_eyes_this_frame = 0; // eye resolves seen so far this frame (0 = first eye, 1 = second eye)
+   bool vr_mode = false;
+   int vr_match_streak = 0;
+   int vr_miss_streak = 0;
+   uint2 vr_eye_size = {0, 0};
+   float vr_camera_distance = 0.f; // last pair's (the IPD, in the game's units: metres)
+   // DLSS for the second eye: a view of Core's instance (own feature and history), with its own output texture
+   SR::InstanceData* vr_view = nullptr;
+   SR::Type vr_view_type = SR::Type::None;
+   ComPtr<ID3D11Texture2D> vr_view_output;
+   ComPtr<ID3D11ShaderResourceView> vr_view_output_srv;
+   bool vr_view_output_recreated = false;
+
+   // ---- VR diagnostics (ReShade's OpenVR compositor hook, when it is there) ----
    // ReShade wraps "IVRCompositor::Submit" in a swapchain without a window, presented once per eye submit
    std::atomic<bool> vr_active = false;
    std::mutex vr_mutex; // everything below
@@ -528,7 +555,6 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    uint2 vr_back_buffer_size = {0, 0}; // ReShade's side-by-side copy: 2 x eye width
    uint32_t vr_back_buffer_format = 0;
    uint64_t vr_init_tick = 0;
-   bool vr_auto_log_done = false;
    // One TAA resolve kind, as seen over the current diagnostics window
    struct VRTaaSig
    {
@@ -717,12 +743,107 @@ class StarWarsSquadrons final : public Game
       return nullptr;
    }
 
-   static DrawOrDispatchOverrideType ReplaceTAAResolve(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd,
-      std::function<void()>* original_draw_dispatch_func)
+   // Records a resolve for the VR detection (see "FrameResolve"). Returns its eye (0 or 1) in VR mode, -1 otherwise.
+   static int ClassifyTaaResolve(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd)
    {
-      SR::InstanceData* const sr_instance_data = (gd.sr_active ? device_data.GetSRInstanceData() : nullptr);
-      if (!sr_instance_data || original_draw_dispatch_func == nullptr || !*original_draw_dispatch_func)
+      uint8_t cb_data[kTaaCbSize];
+      if (!ReadTaaConstants(context, gd, cb_data))
+         return -1;
+      StarWarsSquadronsGameDeviceData::FrameResolve resolve;
+      memcpy(&resolve.area.x, cb_data + kTaaCbWidthOffset, 4);
+      memcpy(&resolve.area.y, cb_data + kTaaCbWidthOffset + 4, 4);
+      if (resolve.area.x == 0 || resolve.area.y == 0)
+         return -1;
+      const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
+      const float* inv_u = reinterpret_cast<const float*>(cb_data + kTaaCbInvUnjitteredVPOffset);
+      float jx, jy;
+      int layout = -1;
+      double errors[2];
+      ComputeJitterNDCAutoLayout(inv_j, inv_u, resolve.area.x, resolve.area.y, jx, jy, layout, errors);
+      resolve.camera_ok = CameraPosition(inv_u, (layout >= 0 ? layout : (std::max)(gd.jitter_layout, 0)) == 1, resolve.camera);
+      if (gd.frame_resolve_count < StarWarsSquadronsGameDeviceData::kMaxFrameResolves)
+         gd.frame_resolves[gd.frame_resolve_count] = resolve;
+      gd.frame_resolve_count++;
+
+      if (!gd.vr_mode || resolve.area.x != gd.vr_eye_size.x || resolve.area.y != gd.vr_eye_size.y || gd.vr_eyes_this_frame >= 2)
+         return -1;
+      return gd.vr_eyes_this_frame++;
+   }
+
+   // End of frame: was it a VR frame? A few in a row switch VR mode on, a longer run without (menus and loading screens
+   // keep rendering both eyes in VR) switches it off.
+   static void UpdateVRMode(StarWarsSquadronsGameDeviceData& gd)
+   {
+      bool pair = false;
+      float distance = 0.f;
+      if (gd.frame_resolve_count == 2)
+      {
+         const auto& a = gd.frame_resolves[0];
+         const auto& b = gd.frame_resolves[1];
+         if (a.area.x == b.area.x && a.area.y == b.area.y && a.camera_ok && b.camera_ok)
+         {
+            const float dx = a.camera[0] - b.camera[0], dy = a.camera[1] - b.camera[1], dz = a.camera[2] - b.camera[2];
+            distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+            // An IPD in metres (with margin for world scale settings). A static picture-in-picture view would be farther.
+            pair = distance > 0.02f && distance < 0.3f;
+         }
+      }
+      constexpr int kFramesToEnter = 3;
+      constexpr int kFramesToLeave = 60;
+      if (pair)
+      {
+         gd.vr_miss_streak = 0;
+         if (++gd.vr_match_streak >= kFramesToEnter)
+         {
+            gd.vr_mode = true;
+            gd.vr_eye_size = gd.frame_resolves[0].area;
+            gd.vr_camera_distance = distance;
+         }
+      }
+      else
+      {
+         gd.vr_match_streak = 0;
+         if (gd.vr_mode && ++gd.vr_miss_streak >= kFramesToLeave)
+            gd.vr_mode = false;
+      }
+      gd.frame_resolve_count = 0;
+      gd.vr_eyes_this_frame = 0;
+   }
+
+   static void DestroyVRView(StarWarsSquadronsGameDeviceData& gd)
+   {
+      if (gd.vr_view)
+      {
+         if (const auto it = sr_implementations.find(gd.vr_view_type); it != sr_implementations.end() && it->second)
+            it->second->DestroyView(gd.vr_view);
+         gd.vr_view = nullptr;
+      }
+      gd.vr_view_type = SR::Type::None;
+      gd.vr_view_output_srv.reset();
+      gd.vr_view_output.reset();
+   }
+
+   static DrawOrDispatchOverrideType ReplaceTAAResolve(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd,
+      std::function<void()>* original_draw_dispatch_func, int vr_eye)
+   {
+      SR::InstanceData* const core_instance_data = (gd.sr_active ? device_data.GetSRInstanceData() : nullptr);
+      if (!core_instance_data || original_draw_dispatch_func == nullptr || !*original_draw_dispatch_func)
          return DrawOrDispatchOverrideType::None;
+      // VR: the first eye uses Core's instance, the second eye a view of it (its own DLSS feature, so its own history)
+      SR::InstanceData* sr_instance_data = core_instance_data;
+      if (vr_eye == 1)
+      {
+         if (gd.vr_view && gd.vr_view_type != device_data.sr_type)
+            DestroyVRView(gd);
+         if (!gd.vr_view)
+         {
+            gd.vr_view = sr_implementations[device_data.sr_type]->CreateView(core_instance_data);
+            gd.vr_view_type = device_data.sr_type;
+         }
+         if (!gd.vr_view)
+            return DrawOrDispatchOverrideType::None; // this SR implementation has no views: the second eye keeps the native TAA
+         sr_instance_data = gd.vr_view;
+      }
 
       ComPtr<ID3D11ShaderResourceView> srv_depth, srv_mvs, srv_color;
       native_device_context->CSGetShaderResources(0, 1, srv_depth.put()); // t0
@@ -792,7 +913,8 @@ class StarWarsSquadrons final : public Game
       const bool near_display = std::abs(int(w) - int(display_w)) <= kMainViewTolerance && std::abs(int(h) - int(display_h)) <= kMainViewTolerance;
       // Above the target (supersampling lowered live below the game's render scale): DLAA at the game's size, downsampled
       const bool above_target = main_aspect && w >= out_w && h >= out_h && w <= display_w * 4 && h <= display_h * 4;
-      const bool in_place = near_target || above_target || (ss <= 1.0f && near_display);
+      // VR eyes: DLAA in place at the eye's render size (the desktop window is only a mirror; upscaling in VR isn't wired yet)
+      const bool in_place = vr_eye >= 0 || near_target || above_target || (ss <= 1.0f && near_display);
       const bool upscale_size = !in_place && main_aspect && w < out_w && h < out_h && w * 4 >= out_w && h * 4 >= out_h;
       if (!in_place && !upscale_size)
       {
@@ -803,7 +925,7 @@ class StarWarsSquadrons final : public Game
          return DrawOrDispatchOverrideType::None;
       const bool upscaling = upscale_size;
       // In place above the display (by more than the padding): the final pass has to downsample
-      const bool downsampling = !upscaling && (w > display_w + kMainViewTolerance || h > display_h + kMainViewTolerance);
+      const bool downsampling = vr_eye < 0 && !upscaling && (w > display_w + kMainViewTolerance || h > display_h + kMainViewTolerance);
       const uint32_t ow = upscaling ? out_w : w, oh = upscaling ? out_h : h;
       const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
       const float* inv_u = reinterpret_cast<const float*>(cb_data + kTaaCbInvUnjitteredVPOffset);
@@ -874,29 +996,57 @@ class StarWarsSquadrons final : public Game
          gd.post_draws_count = 0;
       }
 
-      // SR output (rgba16f): the scene size (DLAA) or the output size (upscaling)
-      D3D11_TEXTURE2D_DESC output_desc = {};
-      if (device_data.sr_output_color)
-         device_data.sr_output_color->GetDesc(&output_desc);
-      const bool output_resized = output_desc.Width != ow || output_desc.Height != oh;
-      if (output_resized || !gd.sr_output_srv)
+      // SR output (rgba16f): the scene size (DLAA) or the output size (upscaling). The second VR eye has its own.
+      D3D11_TEXTURE2D_DESC output_texture_desc = {};
+      output_texture_desc.Width = ow;
+      output_texture_desc.Height = oh;
+      output_texture_desc.MipLevels = 1;
+      output_texture_desc.ArraySize = 1;
+      output_texture_desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+      output_texture_desc.SampleDesc.Count = 1;
+      output_texture_desc.Usage = D3D11_USAGE_DEFAULT;
+      output_texture_desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
+      ID3D11Texture2D* output_texture = nullptr;
+      ID3D11ShaderResourceView* output_srv = nullptr;
+      bool* output_recreated = nullptr;
+      bool output_resized = false;
+      if (vr_eye == 1)
       {
-         gd.sr_output_srv.reset();
-         device_data.sr_output_color.reset();
-         D3D11_TEXTURE2D_DESC desc = {};
-         desc.Width = ow;
-         desc.Height = oh;
-         desc.MipLevels = 1;
-         desc.ArraySize = 1;
-         desc.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-         desc.SampleDesc.Count = 1;
-         desc.Usage = D3D11_USAGE_DEFAULT;
-         desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-         if (SUCCEEDED(native_device->CreateTexture2D(&desc, nullptr, &device_data.sr_output_color)))
-            native_device->CreateShaderResourceView(device_data.sr_output_color.get(), nullptr, gd.sr_output_srv.put());
-         gd.sr_output_recreated = true;
+         D3D11_TEXTURE2D_DESC output_desc = {};
+         if (gd.vr_view_output)
+            gd.vr_view_output->GetDesc(&output_desc);
+         output_resized = output_desc.Width != ow || output_desc.Height != oh;
+         if (output_resized || !gd.vr_view_output_srv)
+         {
+            gd.vr_view_output_srv.reset();
+            gd.vr_view_output.reset();
+            if (SUCCEEDED(native_device->CreateTexture2D(&output_texture_desc, nullptr, gd.vr_view_output.put())))
+               native_device->CreateShaderResourceView(gd.vr_view_output.get(), nullptr, gd.vr_view_output_srv.put());
+            gd.vr_view_output_recreated = true;
+         }
+         output_texture = gd.vr_view_output.get();
+         output_srv = gd.vr_view_output_srv.get();
+         output_recreated = &gd.vr_view_output_recreated;
       }
-      if (!gd.sr_output_srv)
+      else
+      {
+         D3D11_TEXTURE2D_DESC output_desc = {};
+         if (device_data.sr_output_color)
+            device_data.sr_output_color->GetDesc(&output_desc);
+         output_resized = output_desc.Width != ow || output_desc.Height != oh;
+         if (output_resized || !gd.sr_output_srv)
+         {
+            gd.sr_output_srv.reset();
+            device_data.sr_output_color.reset();
+            if (SUCCEEDED(native_device->CreateTexture2D(&output_texture_desc, nullptr, &device_data.sr_output_color)))
+               native_device->CreateShaderResourceView(device_data.sr_output_color.get(), nullptr, gd.sr_output_srv.put());
+            gd.sr_output_recreated = true;
+         }
+         output_texture = device_data.sr_output_color.get();
+         output_srv = gd.sr_output_srv.get();
+         output_recreated = &gd.sr_output_recreated;
+      }
+      if (!output_srv)
       {
          gd.frame_stats.sr_failures++;
          return DrawOrDispatchOverrideType::Replaced;
@@ -929,7 +1079,7 @@ class StarWarsSquadrons final : public Game
 
       const SR::SuperResolutionImpl::DrawData draw_data = {
          .reset = device_data.force_reset_sr || output_resized,
-         .output_color = device_data.sr_output_color.get(),
+         .output_color = output_texture,
          .source_color = res_color.get(),
          .motion_vectors = res_mvs.get(),
          .depth_buffer = res_depth.get(),
@@ -956,8 +1106,7 @@ class StarWarsSquadrons final : public Game
          // the SR backend may have left its output on any slot.
          ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT] = {uav_resolved.get()};
          native_device_context->CSSetUnorderedAccessViews(0, device_data.uav_max_count, uavs, nullptr);
-         ID3D11ShaderResourceView* srv = gd.sr_output_srv.get();
-         native_device_context->CSSetShaderResources(0, 1, &srv);
+         native_device_context->CSSetShaderResources(0, 1, &output_srv);
          // Sharpness constants, re-uploaded only when the setting changes
          if (!gd.copy_cb)
          {
@@ -984,13 +1133,15 @@ class StarWarsSquadrons final : public Game
          return DrawOrDispatchOverrideType::Replaced; // the native result is already in u3
       }
       // DLSS draws nothing into a new output texture until its feature is created again after a draw (see the MEA module)
-      if (std::exchange(gd.sr_output_recreated, false))
+      if (std::exchange(*output_recreated, false))
       {
          SR::SettingsData recreate_settings = settings_data;
          recreate_settings.mvs_jittered = !recreate_settings.mvs_jittered;
          sr_implementations[device_data.sr_type]->UpdateSettings(sr_instance_data, native_device_context, recreate_settings);
       }
       gd.frame_stats.sr_draws++;
+      if (vr_eye >= 0)
+         gd.frame_stats.vr_eye_draws++;
       if (upscaling)
       {
          // The tonemap and the final pass pick the output resolution image up later this frame
@@ -1349,15 +1500,15 @@ class StarWarsSquadrons final : public Game
       return kind == PresentKind::Desktop ? "desktop" : kind == PresentKind::VRLeft ? "VR left eye" : "VR right eye";
    }
 
-   // Every present (the game's window and ReShade's per-eye VR submits) drives the capture. A capture spans one frame:
-   // from a desktop present to the next one in flat mode, from a right eye submit to the next one in VR (the other presents
-   // in between are marked in the log).
-   static void UpdateFrameLog(PresentKind kind, bool vr_active)
+   // Every present (the game's window and ReShade's per-eye VR submits) drives the capture. A capture spans one frame,
+   // from a desktop present to the next one: the window presents once per frame in VR too (the VR presents in between
+   // are marked in the log).
+   static void UpdateFrameLog(PresentKind kind, bool vr)
    {
       const int state = g_frame_log_state.load();
       if (state == 0)
          return;
-      const bool boundary = vr_active ? (kind == PresentKind::VRRight) : (kind == PresentKind::Desktop);
+      const bool boundary = kind == PresentKind::Desktop;
       if (state == 2 && !boundary)
       {
          FrameLogLine(std::string("=== present: ") + PresentKindName(kind) + " ===");
@@ -1371,7 +1522,7 @@ class StarWarsSquadrons final : public Game
             const std::lock_guard lock(g_frame_log_mutex);
             g_frame_log.clear();
             g_frame_log_count = 0;
-            g_frame_log_vr = vr_active;
+            g_frame_log_vr = vr;
          }
          FrameLogLine(std::string("=== capture starts after: ") + PresentKindName(kind) + " ===");
          g_frame_log_state = 2;
@@ -1463,6 +1614,10 @@ class StarWarsSquadrons final : public Game
       snprintf(head, sizeof(head), "t=%.0fs per second: desktop presents %.1f, VR left %.1f, VR right %.1f, TAA resolves %.1f", since_init, gd.vr_window_desktop_presents / seconds,
          gd.vr_window_left_presents / seconds, gd.vr_window_right_presents / seconds, gd.vr_window_taa / seconds);
       std::string text = head;
+      char mode[192];
+      snprintf(mode, sizeof(mode), "\r\n      VR mode %s (eye %ux%u, camera distance %.4f), DLSS eye draws last frame %u, DLSS failures %u", gd.vr_mode ? "ON" : "off", gd.vr_eye_size.x, gd.vr_eye_size.y,
+         gd.vr_camera_distance, gd.last_frame_stats.vr_eye_draws, gd.last_frame_stats.sr_failures);
+      text += mode;
       for (int i = 0; i < gd.vr_taa_sig_count; ++i)
       {
          const auto& sig = gd.vr_taa_sigs[i];
@@ -1498,13 +1653,12 @@ class StarWarsSquadrons final : public Game
       const bool is_vr = swapchain->get_hwnd() == nullptr;
       // ReShade presents the VR swapchain once per eye, with that eye's half of the side-by-side texture as the rect
       const PresentKind kind = !is_vr ? PresentKind::Desktop : (dest_rect && dest_rect->left > 0) ? PresentKind::VRRight : PresentKind::VRLeft;
-      const bool vr_active = gd->vr_active.load();
+      const bool vr = gd->vr_active.load() || gd->vr_mode;
 
       PollFrameLogHotkey();
-      if (vr_active)
+      if (vr)
       {
          const uint64_t now = GetTickCount64();
-         bool arm_auto_log = false;
          {
             const std::lock_guard lock(gd->vr_mutex);
             if (gd->vr_window_start_tick == 0)
@@ -1515,22 +1669,13 @@ class StarWarsSquadrons final : public Game
                gd->vr_window_left_presents++;
             else
                gd->vr_window_right_presents++;
+            if (gd->vr_init_tick == 0)
+               gd->vr_init_tick = now;
             if (now - gd->vr_window_start_tick >= 2000)
                FlushVRWindow(*gd, now);
-            // One automatic capture 30 seconds into VR (hangar/menu), more with the hotkey
-            if (!gd->vr_auto_log_done && gd->vr_init_tick && now - gd->vr_init_tick >= 30000)
-            {
-               gd->vr_auto_log_done = true;
-               arm_auto_log = true;
-            }
-         }
-         if (arm_auto_log && g_frame_log_state.load() == 0)
-         {
-            g_frame_log_state = 1;
-            VRDiagWrite("automatic frame log armed");
          }
       }
-      UpdateFrameLog(kind, vr_active);
+      UpdateFrameLog(kind, vr);
    }
 
    // A TAA resolve while VR is active: recorded for the diagnostics, then left to the game
@@ -1696,6 +1841,15 @@ public:
       device_data.game = new StarWarsSquadronsGameDeviceData;
    }
 
+   void OnDestroyDeviceData(DeviceData& device_data) override
+   {
+      // Before Core deinitializes the SR implementations: the second eye's view shares their runtime
+      if (device_data.game)
+         DestroyVRView(GetGameDeviceData(device_data));
+      delete static_cast<StarWarsSquadronsGameDeviceData*>(device_data.game);
+      device_data.game = nullptr;
+   }
+
    DrawOrDispatchOverrideType OnDrawOrDispatch(ID3D11Device* native_device, ID3D11DeviceContext* native_device_context, CommandListData& cmd_list_data, DeviceData& device_data, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& original_shader_hashes, bool is_custom_pass, bool& updated_cbuffers, std::function<void()>* original_draw_dispatch_func) override
    {
       if (!is_custom_pass && g_frame_log_state.load(std::memory_order_relaxed) == 2)
@@ -1768,19 +1922,20 @@ public:
 
       device_data.taa_detected = true;
       gd.frame_stats.taa_resolves++;
-      // VR: DLSS isn't wired for the per-eye views yet (phase 1 only records them), the game keeps its TAA
-      if (gd.vr_active.load(std::memory_order_relaxed))
-      {
-         gd.frame_stats.taa_vr++;
-         RecordVRTaaResolve(native_device_context, gd);
-         return DrawOrDispatchOverrideType::None;
-      }
       if (native_device_context->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
       {
          gd.frame_stats.taa_deferred++;
          return DrawOrDispatchOverrideType::None; // SR can't run on a deferred context: native TAA
       }
-      return ReplaceTAAResolve(native_device, native_device_context, device_data, gd, original_draw_dispatch_func);
+      const int vr_eye = ClassifyTaaResolve(native_device_context, gd);
+      if (vr_eye >= 0)
+         gd.frame_stats.taa_vr++;
+      if (gd.vr_mode || gd.vr_active.load(std::memory_order_relaxed))
+         RecordVRTaaResolve(native_device_context, gd);
+      // In VR mode only the eyes are replaced (anything else keeps the native TAA)
+      if (gd.vr_mode && vr_eye < 0)
+         return DrawOrDispatchOverrideType::None;
+      return ReplaceTAAResolve(native_device, native_device_context, device_data, gd, original_draw_dispatch_func, vr_eye);
    }
 
    void OnPresent(ID3D11Device* native_device, DeviceData& device_data) override
@@ -1790,6 +1945,7 @@ public:
       device_data.force_reset_sr = !device_data.has_drawn_sr;
       device_data.has_drawn_sr = false;
       gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
+      UpdateVRMode(gd);
       if ((gd.upscaling_frame || gd.downsample_frame) && !gd.final_upscaled)
          gd.frame_stats.upscale_incomplete++;
       gd.upscaling_frame = false;
@@ -1817,7 +1973,9 @@ public:
 
    void CleanExtraSRResources(DeviceData& device_data) override
    {
-      GetGameDeviceData(device_data).sr_output_srv.reset();
+      auto& gd = GetGameDeviceData(device_data);
+      gd.sr_output_srv.reset();
+      DestroyVRView(gd);
    }
 
    void LoadConfigs() override
@@ -1845,8 +2003,12 @@ public:
       ImGui::NewLine();
       ImGui::Text("%s", kModDisplayName);
       const bool dlss_selected = device_data.sr_type == SR::Type::DLSS;
-      if (gd.vr_active.load())
-         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: VR detected - native TAA (DLSS in VR is in development: recording diagnostics to SWS_VRDiag.txt).");
+      if (gd.vr_mode && dlss_selected && s.vr_eye_draws >= 2)
+         ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active in VR (DLAA per eye, %ux%u)", gd.vr_eye_size.x, gd.vr_eye_size.y);
+      else if (gd.vr_mode && dlss_selected)
+         ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: VR detected (eye %ux%u), DLSS on %u of 2 eyes - see diagnostics.", gd.vr_eye_size.x, gd.vr_eye_size.y, s.vr_eye_draws);
+      else if (gd.vr_mode)
+         ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: VR detected (eye %ux%u) - native TAA (select DLSS in \"Super Resolution\" above).", gd.vr_eye_size.x, gd.vr_eye_size.y);
       else if (!device_data.taa_detected)
          ImGui::TextColored(ImVec4(1.f, 0.7f, 0.2f, 1.f), "Status: waiting for the game's TAA (set Anti-Aliasing to High/Low in the game options).");
       else if (!dlss_selected)
@@ -1906,13 +2068,13 @@ public:
       {
          ImGui::Text("TAA resolves/frame: %u (deferred %u, other size %u, VR %u)", s.taa_resolves, s.taa_deferred, s.taa_size_mismatch, s.taa_vr);
          {
+            ImGui::Text("VR mode: %s (eye %ux%u, camera distance %.4f), DLSS eye draws/frame %u, second eye view %s", gd.vr_mode ? "on" : "off", gd.vr_eye_size.x, gd.vr_eye_size.y, gd.vr_camera_distance,
+               s.vr_eye_draws, gd.vr_view ? "created" : "none");
             const std::lock_guard lock(gd.vr_mutex);
             if (gd.vr_swapchain != 0)
-            {
-               ImGui::Text("VR swapchain: %s, side-by-side %ux%u format %u", gd.vr_active.load() ? "active" : "destroyed", gd.vr_back_buffer_size.x, gd.vr_back_buffer_size.y, gd.vr_back_buffer_format);
-               if (!gd.vr_last_summary.empty())
-                  ImGui::TextUnformatted(gd.vr_last_summary.c_str());
-            }
+               ImGui::Text("ReShade VR swapchain: %s, side-by-side %ux%u format %u", gd.vr_active.load() ? "active" : "destroyed", gd.vr_back_buffer_size.x, gd.vr_back_buffer_size.y, gd.vr_back_buffer_format);
+            if (!gd.vr_last_summary.empty())
+               ImGui::TextUnformatted(gd.vr_last_summary.c_str());
          }
          ImGui::Text("TAA size: %ux%u (textures %ux%u), output size: %ux%u", gd.last_taa_size.x, gd.last_taa_size.y, gd.last_texture_size.x, gd.last_texture_size.y,
             uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));

@@ -218,6 +218,12 @@ namespace SR
 		// Called when it stops being the selected one. It stays initialized, but can release what it costs while unused.
 		virtual void ReleaseResources(InstanceData* data) {}
 
+		// An extra view (e.g. the second eye in VR): an independent instance with its own settings and history that shares
+		// the runtime of "parent" (an instance that passed "Init()"). Returns nullptr if the implementation doesn't support it.
+		// Use it like any instance (UpdateSettings/Draw), then destroy it with "DestroyView()" before "parent" is deinitialized.
+		virtual InstanceData* CreateView(const InstanceData* parent) { return nullptr; }
+		virtual void DestroyView(InstanceData*& view) {}
+
 		// Note that this might expect the same command list all the times.
 		// Returns true if the settings changed or were up to date.
 		virtual bool UpdateSettings(InstanceData* data, ID3D11DeviceContext* command_list, const SettingsData& settings_data) { return false; }

@@ -41,6 +41,8 @@ namespace NGX
 		// Current global capabilities params (independent from the current settings/res).
 		NVSDK_NGX_Parameter*								capabilities_params = nullptr;
 		Microsoft::WRL::ComPtr<ID3D11Device>		device;
+		// False for an extra view ("CreateView()"): its capabilities params belong to the parent, which owns the NGX runtime
+		bool													owns_capabilities = true;
 
 		virtual ~DLSSInstanceData()
 		{
@@ -64,7 +66,7 @@ namespace NGX
 				}
 			}
 
-			if (capabilities_params != nullptr)
+			if (capabilities_params != nullptr && owns_capabilities)
 			{
 				assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_DestroyParameters(capabilities_params)));
 			}
@@ -240,6 +242,28 @@ void NGX::DLSS::Deinit(SR::InstanceData*& data, ID3D11Device* optional_device)
 
 		assert(NVSDK_NGX_SUCCEED(NVSDK_NGX_D3D11_Shutdown1(optional_device)));
 	}
+}
+
+SR::InstanceData* NGX::DLSS::CreateView(const SR::InstanceData* parent)
+{
+	const auto* parent_data = static_cast<const DLSSInstanceData*>(parent);
+	if (parent_data == nullptr || !parent_data->is_supported || parent_data->capabilities_params == nullptr)
+		return nullptr;
+	// NGX is initialized once per device (by the parent): a view only creates its own DLSS feature (in "UpdateSettings()")
+	auto* view = new DLSSInstanceData();
+	view->device = parent_data->device;
+	view->capabilities_params = parent_data->capabilities_params;
+	view->owns_capabilities = false;
+	view->is_supported = parent_data->is_supported;
+	view->min_resolution = parent_data->min_resolution;
+	return view;
+}
+
+void NGX::DLSS::DestroyView(SR::InstanceData*& view)
+{
+	// Releases the view's own features and parameters, never the NGX runtime ("NVSDK_NGX_D3D11_Shutdown1()")
+	delete static_cast<DLSSInstanceData*>(view);
+	view = nullptr;
 }
 
 bool NGX::DLSS::HasInit(const SR::InstanceData* data) const

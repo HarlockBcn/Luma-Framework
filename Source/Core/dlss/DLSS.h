@@ -25,6 +25,9 @@ namespace NGX
 		virtual bool Init(SR::InstanceData*& data, ID3D11Device* device, IDXGIAdapter* adapter = nullptr) override;
 		virtual void Deinit(SR::InstanceData*& data, ID3D11Device* optional_device = nullptr) override;
 
+		virtual SR::InstanceData* CreateView(const SR::InstanceData* parent) override;
+		virtual void DestroyView(SR::InstanceData*& view) override;
+
 		virtual bool UpdateSettings(SR::InstanceData* data, ID3D11DeviceContext* command_list, const SR::SettingsData& settings_data) override;
 
 		virtual bool Draw(const SR::InstanceData* data, ID3D11DeviceContext* command_list, const DrawData& draw_data) override;

@@ -1050,6 +1050,14 @@ namespace Mcp
          {
             inner->ReleaseResources(data);
          }
+         SR::InstanceData* CreateView(const SR::InstanceData* parent) override
+         {
+            return inner->CreateView(parent);
+         }
+         void DestroyView(SR::InstanceData*& view) override
+         {
+            inner->DestroyView(view);
+         }
          bool IsReady(const SR::InstanceData* data) const override
          {
             return inner->IsReady(data);
