@@ -156,6 +156,9 @@ namespace
    bool g_vr_diag_started = false;
    void VRDiagWrite(const std::string& line)
    {
+#if !DEVELOPMENT // a development tool: user builds don't write files into the game folder
+      return;
+#endif
       const std::filesystem::path path = GameFolderFile(L"SWS_VRDiag.txt");
       if (FILE* file = _wfopen(path.c_str(), g_vr_diag_started ? L"ab" : L"wb"))
       {
@@ -2220,6 +2223,9 @@ class StarWarsSquadrons final : public Game
    // Ctrl+Shift+L arms a frame capture (the overlay is hard to reach with a headset on)
    static void PollFrameLogHotkey()
    {
+#if !DEVELOPMENT // development builds only (the panel's button stays)
+      return;
+#endif
       static bool was_down = false;
       const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState('L') & 0x8000);
       if (down && !was_down && g_frame_log_state.load() == 0)
@@ -2979,7 +2985,7 @@ public:
             g_frame_log_state = 1;
          if (ImGui::IsItemHovered())
             ImGui::SetTooltip("Writes every draw/dispatch of the next frame (shaders, targets, inputs) to SWS_FrameLog.txt in the game folder.\n"
-                              "Hotkey: Ctrl+Shift+L. In VR the capture spans one VR frame and goes to SWS_FrameLog_VR_<time>.txt.");
+                              "In VR the capture spans one VR frame and goes to SWS_FrameLog_VR_<time>.txt (hotkey Ctrl+Shift+L in development builds).");
          if (!g_frame_log_last_path.empty())
          {
             ImGui::SameLine();
