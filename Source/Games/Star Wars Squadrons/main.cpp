@@ -40,6 +40,13 @@
 #include <array>
 #include <cmath>
 
+// Development builds: the game's window Present is hooked to study how it paces VR (see "InstallWindowPresentHook")
+#if DEVELOPMENT && ENABLE_SAFETYHOOK
+#define SWS_WINDOW_PRESENT_HOOK 1
+#else
+#define SWS_WINDOW_PRESENT_HOOK 0
+#endif
+
 namespace
 {
    constexpr const char* kModDisplayName = "Star Wars Squadrons DLSS Mod";
@@ -174,6 +181,170 @@ namespace
          fclose(file);
       }
    }
+
+#if SWS_WINDOW_PRESENT_HOOK
+   // ---- The game's window Present, hooked below ReShade (development builds) ----
+   // In VR the window is only a mirror, but its Present paces the game to the monitor (see docs/vr.md). The hook (on DXGI's
+   // own Present/Present1, which ReShade's swapchain calls with the game's arguments) records how the game presents it:
+   // sync interval, flags, result and the time spent inside DXGI. To test, while in VR it can also stop the window's
+   // Present from waiting (sync interval 0) or skip it (the window keeps its last image). Ctrl+Shift+M cycles the modes.
+   enum class WindowPresentMode : int
+   {
+      Game = 0,
+      NoWait = 1,
+      Skip = 2,
+      Count = 3
+   };
+   const char* WindowPresentModeName(int mode)
+   {
+      return mode == int(WindowPresentMode::NoWait) ? "don't wait (sync interval 0)" : mode == int(WindowPresentMode::Skip) ? "skip (no mirror)" : "game's";
+   }
+   std::atomic<int> g_window_present_mode = int(WindowPresentMode::Game); // applied only in VR; not saved
+   std::atomic<bool> g_window_present_vr = false;                          // set by the window's present event, right before the real Present
+   std::atomic<void*> g_window_swapchain = nullptr;                         // the game's window swapchain (DXGI's, below ReShade)
+   std::mutex g_window_present_hook_mutex;
+   safetyhook::InlineHook g_present_hook;
+   safetyhook::InlineHook g_present1_hook;
+   bool g_window_present_hook_tried = false;
+   bool g_window_present_hook_ok = false;
+   bool g_window_present1_hook_ok = false;
+
+   struct WindowPresentStats
+   {
+      uint32_t calls = 0, present1_calls = 0;
+      uint32_t sync_counts[5] = {}; // the sync interval the game asked for (0-4)
+      uint32_t flags_seen = 0;      // all the flags seen, OR'ed
+      uint32_t ok = 0, occluded = 0, failed = 0;
+      HRESULT last_failure = S_OK;
+      uint32_t changed = 0, skipped = 0; // by the test mode
+      double real_ms_sum = 0.0, real_ms_max = 0.0; // time inside DXGI's Present
+      uint32_t real_count = 0;
+   };
+   std::mutex g_window_present_stats_mutex; // everything below
+   WindowPresentStats g_window_present_stats[2]; // [0] flat, [1] VR; reset by each VR diagnostics window
+   uint32_t g_other_swapchain_presents = 0;      // DXGI presents of other swapchains (expected 0)
+   UINT g_window_present_last_sync = 0, g_window_present_last_flags = 0;
+   HRESULT g_window_present_last_hr = S_OK;
+   double g_window_present_last_ms = 0.0;
+   bool g_window_present_last_present1 = false;
+
+   HRESULT WindowPresentCommon(void* swapchain, UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS* params, bool present1)
+   {
+      const auto call = [&](UINT sync) {
+         return present1 ? g_present1_hook.stdcall<HRESULT>(static_cast<IDXGISwapChain1*>(swapchain), sync, flags, params)
+                         : g_present_hook.stdcall<HRESULT>(static_cast<IDXGISwapChain*>(swapchain), sync, flags);
+      };
+      if (swapchain != g_window_swapchain.load())
+      {
+         {
+            const std::lock_guard lock(g_window_present_stats_mutex);
+            g_other_swapchain_presents++;
+         }
+         return call(sync_interval);
+      }
+      const bool vr = g_window_present_vr.load();
+      const int mode = vr ? g_window_present_mode.load() : int(WindowPresentMode::Game);
+      const bool test_only = (flags & DXGI_PRESENT_TEST) != 0;
+      bool skipped = false, changed = false;
+      HRESULT hr = S_OK;
+      double ms = -1.0;
+      if (mode == int(WindowPresentMode::Skip) && !test_only)
+      {
+         skipped = true;
+      }
+      else
+      {
+         UINT sync = sync_interval;
+         if (mode == int(WindowPresentMode::NoWait) && sync != 0 && !test_only)
+         {
+            sync = 0;
+            changed = true;
+         }
+         LARGE_INTEGER start, end, frequency;
+         QueryPerformanceCounter(&start);
+         hr = call(sync);
+         QueryPerformanceCounter(&end);
+         QueryPerformanceFrequency(&frequency);
+         ms = double(end.QuadPart - start.QuadPart) * 1000.0 / double(frequency.QuadPart);
+      }
+      const std::lock_guard lock(g_window_present_stats_mutex);
+      WindowPresentStats& s = g_window_present_stats[vr ? 1 : 0];
+      s.calls++;
+      s.present1_calls += present1 ? 1 : 0;
+      s.sync_counts[(std::min)(sync_interval, 4u)]++;
+      s.flags_seen |= flags;
+      if (hr == DXGI_STATUS_OCCLUDED)
+         s.occluded++;
+      else if (FAILED(hr))
+      {
+         s.failed++;
+         s.last_failure = hr;
+      }
+      else
+         s.ok++;
+      s.changed += changed ? 1 : 0;
+      s.skipped += skipped ? 1 : 0;
+      if (ms >= 0.0)
+      {
+         s.real_ms_sum += ms;
+         s.real_ms_max = (std::max)(s.real_ms_max, ms);
+         s.real_count++;
+         g_window_present_last_ms = ms;
+      }
+      g_window_present_last_sync = sync_interval;
+      g_window_present_last_flags = flags;
+      g_window_present_last_hr = hr;
+      g_window_present_last_present1 = present1;
+      return hr;
+   }
+
+   HRESULT STDMETHODCALLTYPE HookedWindowPresent(IDXGISwapChain* swapchain, UINT sync_interval, UINT flags)
+   {
+      return WindowPresentCommon(swapchain, sync_interval, flags, nullptr, false);
+   }
+
+   HRESULT STDMETHODCALLTYPE HookedWindowPresent1(IDXGISwapChain1* swapchain, UINT sync_interval, UINT flags, const DXGI_PRESENT_PARAMETERS* params)
+   {
+      return WindowPresentCommon(swapchain, sync_interval, flags, params, true);
+   }
+
+   // On the window swapchain's creation (the game's thread, before its first Present). The methods are shared by all the
+   // DXGI swapchains of their class: the hook only acts on this one.
+   void InstallWindowPresentHook(IDXGISwapChain* swapchain)
+   {
+      const std::lock_guard lock(g_window_present_hook_mutex);
+      g_window_swapchain = swapchain;
+      if (g_window_present_hook_tried)
+         return;
+      g_window_present_hook_tried = true;
+      constexpr size_t present_index = 8;   // IUnknown (3) + IDXGIObject (4) + IDXGIDeviceSubObject (1)
+      constexpr size_t present1_index = 22; // + IDXGISwapChain (10) + IDXGISwapChain1's GetDesc1, GetFullscreenDesc, GetHwnd, GetCoreWindow
+      if (auto hook = safetyhook::InlineHook::create(Hooks::GetVirtualFunction(swapchain, present_index), reinterpret_cast<void*>(&HookedWindowPresent), safetyhook::InlineHook::StartDisabled))
+      {
+         g_present_hook = std::move(*hook);
+         g_window_present_hook_ok = Hooks::SetEnabled(g_present_hook, true);
+      }
+      IDXGISwapChain1* swapchain1 = nullptr;
+      if (SUCCEEDED(swapchain->QueryInterface(IID_PPV_ARGS(&swapchain1))))
+      {
+         if (auto hook = safetyhook::InlineHook::create(Hooks::GetVirtualFunction(swapchain1, present1_index), reinterpret_cast<void*>(&HookedWindowPresent1), safetyhook::InlineHook::StartDisabled))
+         {
+            g_present1_hook = std::move(*hook);
+            g_window_present1_hook_ok = Hooks::SetEnabled(g_present1_hook, true);
+         }
+         swapchain1->Release();
+      }
+   }
+
+   std::string DescribeWindowPresentStats(const WindowPresentStats& s, double seconds)
+   {
+      char text[384];
+      snprintf(text, sizeof(text), "%.1f/s (Present1 %u), sync interval asked 0:%u 1:%u 2:%u 3:%u 4+:%u, flags 0x%X, inside DXGI %.2f ms avg (%.2f max), ok %u, occluded %u, failed %u (0x%08X), test mode changed %u, skipped %u",
+         seconds > 0.0 ? s.calls / seconds : 0.0, s.present1_calls, s.sync_counts[0], s.sync_counts[1], s.sync_counts[2], s.sync_counts[3], s.sync_counts[4], s.flags_seen,
+         s.real_count ? s.real_ms_sum / s.real_count : 0.0, s.real_ms_max, s.ok, s.occluded, s.failed, unsigned(s.last_failure), s.changed, s.skipped);
+      return text;
+   }
+#endif
 
    std::string DescribeResource(ID3D11Resource* resource)
    {
@@ -2238,6 +2409,22 @@ class StarWarsSquadrons final : public Game
       was_down = down;
    }
 
+#if SWS_WINDOW_PRESENT_HOOK
+   // Ctrl+Shift+M cycles the window Present test mode (VR only; the panel has the same setting)
+   static void PollWindowPresentModeHotkey()
+   {
+      static bool was_down = false;
+      const bool down = (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState('M') & 0x8000);
+      if (down && !was_down)
+      {
+         const int mode = (g_window_present_mode.load() + 1) % int(WindowPresentMode::Count);
+         g_window_present_mode = mode;
+         VRDiagWrite(std::string("window Present test mode (Ctrl+Shift+M): ") + WindowPresentModeName(mode));
+      }
+      was_down = down;
+   }
+#endif
+
    static StarWarsSquadronsGameDeviceData* GetGameDeviceData(reshade::api::device* device)
    {
       DeviceData* device_data = device ? device->get_private_data<DeviceData>() : nullptr;
@@ -2253,6 +2440,10 @@ class StarWarsSquadrons final : public Game
       if (swapchain->get_hwnd() != nullptr)
       {
          DescribeDesktopSwapchain(swapchain, *gd);
+#if SWS_WINDOW_PRESENT_HOOK
+         if (auto* native = reinterpret_cast<IDXGISwapChain*>(swapchain->get_native()))
+            InstallWindowPresentHook(native);
+#endif
          return;
       }
       const reshade::api::resource_desc desc = swapchain->get_device()->get_resource_desc(swapchain->get_back_buffer(0));
@@ -2274,7 +2465,13 @@ class StarWarsSquadrons final : public Game
    static void OnDestroyAnySwapchain(reshade::api::swapchain* swapchain, bool resize)
    {
       if (swapchain->get_hwnd() != nullptr)
+      {
+#if SWS_WINDOW_PRESENT_HOOK
+         if (!resize && swapchain->get_native() == reinterpret_cast<uint64_t>(g_window_swapchain.load()))
+            g_window_swapchain = nullptr;
+#endif
          return;
+      }
       auto* gd = GetGameDeviceData(swapchain->get_device());
       if (!gd)
          return;
@@ -2319,6 +2516,27 @@ class StarWarsSquadrons final : public Game
             gd.present_block_ms_sum / gd.present_block_count, gd.present_block_ms_max, gd.desktop_swapchain_info.c_str());
          text += pacing;
       }
+#if SWS_WINDOW_PRESENT_HOOK
+      // How the game presents its window (DXGI's own Present, below ReShade): in VR this window, and before it in flat
+      {
+         std::string line = "\r\n      window Present (DXGI hook ";
+         {
+            const std::lock_guard lock_hook(g_window_present_hook_mutex);
+            line += !g_window_present_hook_tried ? "not installed" : g_window_present_hook_ok ? (g_window_present1_hook_ok ? "Present+Present1" : "Present only") : "FAILED";
+         }
+         line += std::string(", test mode: ") + WindowPresentModeName(g_window_present_mode.load()) + ")";
+         const std::lock_guard lock_stats(g_window_present_stats_mutex);
+         line += " VR: " + DescribeWindowPresentStats(g_window_present_stats[1], seconds);
+         if (g_window_present_stats[0].calls > 0)
+            line += "\r\n      window Present flat (since the last window): " + DescribeWindowPresentStats(g_window_present_stats[0], 0.0);
+         if (g_other_swapchain_presents > 0)
+            line += "\r\n      other DXGI swapchains presented: " + std::to_string(g_other_swapchain_presents);
+         g_window_present_stats[0] = {};
+         g_window_present_stats[1] = {};
+         g_other_swapchain_presents = 0;
+         text += line;
+      }
+#endif
       gd.present_block_ms_sum = gd.present_block_ms_max = 0.0;
       gd.frame_interval_ms_sum = gd.frame_interval_ms_max = 0.0;
       gd.present_block_count = gd.frame_interval_count = 0;
@@ -2433,9 +2651,15 @@ class StarWarsSquadrons final : public Game
          }
          gd->last_present_start = now;
          gd->present_start = now;
+#if SWS_WINDOW_PRESENT_HOOK
+         g_window_present_vr = vr; // the test mode only touches the window's Present in VR
+#endif
       }
 
       PollFrameLogHotkey();
+#if SWS_WINDOW_PRESENT_HOOK
+      PollWindowPresentModeHotkey();
+#endif
       if (vr)
       {
          const uint64_t now = GetTickCount64();
@@ -2953,6 +3177,23 @@ public:
             if (!gd.vr_last_summary.empty())
                ImGui::TextUnformatted(gd.vr_last_summary.c_str());
          }
+#if SWS_WINDOW_PRESENT_HOOK
+         {
+            int mode = g_window_present_mode.load();
+            if (ImGui::Combo("VR window Present (test)", &mode, "Game's\0Don't wait (sync interval 0)\0Skip (no mirror)\0\0"))
+            {
+               g_window_present_mode = mode;
+               VRDiagWrite(std::string("window Present test mode (panel): ") + WindowPresentModeName(mode));
+            }
+            if (ImGui::IsItemHovered())
+               ImGui::SetTooltip("Development: what the game's desktop window does in VR (it paces the game to the monitor).\n"
+                                 "Don't wait: presented with sync interval 0. Skip: not presented (it keeps its last image).\n"
+                                 "Only applied while in VR. Ctrl+Shift+M cycles it. Not saved.");
+            const std::lock_guard lock(g_window_present_stats_mutex);
+            ImGui::Text("Window Present (last call): %s, sync interval %u, flags 0x%X, %.2f ms inside DXGI, result 0x%08X", g_window_present_last_present1 ? "Present1" : "Present", g_window_present_last_sync,
+               g_window_present_last_flags, g_window_present_last_ms, unsigned(g_window_present_last_hr));
+         }
+#endif
          ImGui::Text("TAA size: %ux%u (textures %ux%u), output size: %ux%u", gd.last_taa_size.x, gd.last_taa_size.y, gd.last_texture_size.x, gd.last_texture_size.y,
             uint32_t(device_data.output_resolution.x), uint32_t(device_data.output_resolution.y));
          ImGui::Text("DLSS draws/frame: %u, failures %u", s.sr_draws, s.sr_failures);
