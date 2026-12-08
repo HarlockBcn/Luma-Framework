@@ -405,6 +405,29 @@ namespace
       return true;
    }
 
+   // The VR runtime's recommended eye size: what the game renders at 100% VR resolution scale (its "GstRender.ResolutionScaleVR"
+   // multiplies it), so DLSS's target in VR. Through the game's own openvr_api.dll; "GetRecommendedRenderTargetSize" is the
+   // first method of every IVRSystem version. Only valid once the game initialized OpenVR.
+   bool QueryVRRecommendedSize(uint32_t& width, uint32_t& height)
+   {
+      width = height = 0;
+      const HMODULE openvr = GetModuleHandleW(L"openvr_api.dll");
+      if (!openvr)
+         return false;
+      using GetGenericInterfaceFn = void*(__cdecl*)(const char*, int*);
+      const auto get_generic_interface = reinterpret_cast<GetGenericInterfaceFn>(GetProcAddress(openvr, "VR_GetGenericInterface"));
+      if (!get_generic_interface)
+         return false;
+      int error = 0;
+      void* system = get_generic_interface("IVRSystem_022", &error); // the version the game asks for
+      if (!system || error != 0)
+         return false;
+      using GetRecommendedRenderTargetSizeFn = void (*)(void*, uint32_t*, uint32_t*);
+      const auto get_size = reinterpret_cast<GetRecommendedRenderTargetSizeFn>((*reinterpret_cast<void***>(system))[0]);
+      get_size(system, &width, &height);
+      return width >= 64 && height >= 64 && width <= 16384 && height <= 16384;
+   }
+
    // The camera position in world space: the projection maps it to (0, 0, z, 0) (its 4th column is (0, 0, z, 0), also
    // for the asymmetric per-eye frustums of VR), so it is inverse(VP) * (0, 0, 1, 0), dehomogenized.
    bool CameraPosition(const float* inv_view_projection, bool registers_are_rows, float (&out)[3])
@@ -503,6 +526,10 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       uint32_t post_taa_draws = 0;
       uint32_t taa_vr = 0;      // resolves recognized as VR eyes
       uint32_t vr_eye_draws = 0; // DLSS draws on VR eyes
+      uint32_t vr_eyes_upscaled = 0;   // eyes whose tonemap was re-run at the target size
+      uint32_t vr_ui_upscaled = 0;     // UI draws re-run into our eye images
+      uint32_t vr_compositions = 0;    // side-by-side composition draws re-issued (enlarged texture)
+      uint32_t vr_compositions_upscaled = 0; // ... with our eye image
    };
    Stats frame_stats;      // being accumulated this frame
    Stats last_frame_stats; // shown
@@ -546,6 +573,30 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    ComPtr<ID3D11Texture2D> vr_view_output;
    ComPtr<ID3D11ShaderResourceView> vr_view_output_srv;
    bool vr_view_output_recreated = false;
+
+   // ---- VR upscaling (the game's VR resolution scale below 100%) ----
+   // The game renders each eye at its scale x the runtime's recommended size and submits them at that size (the compositor
+   // stretches them). With DLSS, each eye is upscaled to the recommended size ("vr_target_size"): the eye's tonemap and UI
+   // are re-run at that size into our own eye images, and the game's side-by-side texture (the one it submits, with
+   // relative bounds) is created at that size too, so the composition draws our eye images into it.
+   std::atomic<uint32_t> vr_target_w = 0, vr_target_h = 0; // the runtime's recommended eye size (0: unknown)
+   uint64_t vr_target_query_tick = 0;
+   std::mutex vr_sbs_mutex;
+   std::unordered_set<uint64_t> vr_sbs_textures; // side-by-side textures created enlarged (handles)
+   uint2 vr_sbs_game_size = {0, 0};               // the size the game asked for (last one)
+   uint2 vr_sbs_size = {0, 0};                    // the size we created it at
+   // This frame's eye being processed after its TAA (-1: none), and what its chain has done so far
+   int vr_up_eye = -1;
+   bool vr_up_tonemapped = false;
+   ID3D11ShaderResourceView* vr_up_dlss_srv = nullptr; // non-owning: the eye's DLSS output (Core's or the view's)
+   // Per eye: the game's eye image (its tonemap target) and ours at the target size
+   ComPtr<ID3D11Resource> vr_game_eye_image[2];
+   ComPtr<ID3D11Texture2D> vr_eye_image[2];
+   ComPtr<ID3D11RenderTargetView> vr_eye_image_rtv[2];
+   ComPtr<ID3D11ShaderResourceView> vr_eye_image_srv[2];
+   DXGI_FORMAT vr_eye_image_rtv_format[2] = {};
+   DXGI_FORMAT vr_eye_image_srv_format[2] = {};
+   bool vr_eye_ready[2] = {}; // this frame: our eye image holds the upscaled tonemap (+ UI)
 
    // ---- GPU time of the mod's DLSS work (DLSS + the copy/RCAS pass), per view: 0 = flat or first eye, 1 = second eye ----
    // Timestamp queries in a small ring of frames, read back without stalling a few frames later.
@@ -728,6 +779,10 @@ class StarWarsSquadrons final : public Game
          }
       }
       gd.small_cb_shadows.erase(resource.handle);
+      {
+         const std::lock_guard lock_sbs(gd.vr_sbs_mutex);
+         gd.vr_sbs_textures.erase(resource.handle);
+      }
    }
 
    // ---------------------------------------------------------------- TAA -> DLSS ----------------------------------------------------------------
@@ -1030,20 +1085,37 @@ class StarWarsSquadrons final : public Game
       const bool near_display = std::abs(int(w) - int(display_w)) <= kMainViewTolerance && std::abs(int(h) - int(display_h)) <= kMainViewTolerance;
       // Above the target (supersampling lowered live below the game's render scale): DLAA at the game's size, downsampled
       const bool above_target = main_aspect && w >= out_w && h >= out_h && w <= display_w * 4 && h <= display_h * 4;
-      // VR eyes: DLAA in place at the eye's render size (the desktop window is only a mirror; upscaling in VR isn't wired yet)
-      const bool in_place = vr_eye >= 0 || near_target || above_target || (ss <= 1.0f && near_display);
-      const bool upscale_size = !in_place && main_aspect && w < out_w && h < out_h && w * 4 >= out_w && h * 4 >= out_h;
+      // VR eyes (the desktop window is only a mirror): upscaled to the runtime's recommended eye size when the game renders
+      // below it and the side-by-side texture it submits was created at that size (see "OnCreateResourceVR"), else DLAA in
+      // place at the eye's render size
+      bool vr_upscale = false;
+      uint32_t vr_out_w = 0, vr_out_h = 0;
+      if (vr_eye >= 0)
+      {
+         vr_out_w = gd.vr_target_w.load();
+         vr_out_h = gd.vr_target_h.load();
+         bool sbs_ready = false;
+         {
+            const std::lock_guard lock(gd.vr_sbs_mutex);
+            sbs_ready = !gd.vr_sbs_textures.empty() && gd.vr_sbs_size.x == vr_out_w * 2 && gd.vr_sbs_size.y == vr_out_h;
+         }
+         const float vr_aspect = float(vr_out_w) / float((std::max)(vr_out_h, 1u));
+         vr_upscale = sbs_ready && vr_out_w > 0 && w < vr_out_w && h < vr_out_h && w * 4 >= vr_out_w && h * 4 >= vr_out_h && std::fabs(float(w) / float(h) - vr_aspect) < 0.03f * vr_aspect &&
+                      FindNativeCS(device_data, CompileTimeStringHash("SWS Compose Upscaled CS")) != nullptr;
+      }
+      const bool in_place = (vr_eye >= 0 && !vr_upscale) || (vr_eye < 0 && (near_target || above_target || (ss <= 1.0f && near_display)));
+      const bool upscale_size = vr_upscale || (vr_eye < 0 && !in_place && main_aspect && w < out_w && h < out_h && w * 4 >= out_w && h * 4 >= out_h);
       if (!in_place && !upscale_size)
       {
          gd.frame_stats.taa_size_mismatch++;
          return DrawOrDispatchOverrideType::None;
       }
-      if (upscale_size && gd.upscaling_unsupported)
+      if (vr_eye < 0 && upscale_size && gd.upscaling_unsupported)
          return DrawOrDispatchOverrideType::None;
       const bool upscaling = upscale_size;
       // In place above the display (by more than the padding): the final pass has to downsample
       const bool downsampling = vr_eye < 0 && !upscaling && (w > display_w + kMainViewTolerance || h > display_h + kMainViewTolerance);
-      const uint32_t ow = upscaling ? out_w : w, oh = upscaling ? out_h : h;
+      const uint32_t ow = upscaling ? (vr_upscale ? vr_out_w : out_w) : w, oh = upscaling ? (vr_upscale ? vr_out_h : out_h) : h;
       const float* inv_j = reinterpret_cast<const float*>(cb_data + kTaaCbInvJitteredVPOffset);
       const float* inv_u = reinterpret_cast<const float*>(cb_data + kTaaCbInvUnjitteredVPOffset);
       float jx = 0.f, jy = 0.f;
@@ -1262,7 +1334,20 @@ class StarWarsSquadrons final : public Game
       gd.frame_stats.sr_draws++;
       if (vr_eye >= 0)
          gd.frame_stats.vr_eye_draws++;
-      if (upscaling)
+      if (upscaling && vr_eye >= 0)
+      {
+         // This eye's tonemap and UI are re-run at the target size later (see "TryVRUpscaleTonemap"), before the next eye
+         gd.frame_stats.upscaled_draws++;
+         gd.vr_up_eye = vr_eye;
+         gd.vr_up_tonemapped = false;
+         gd.vr_up_dlss_srv = output_srv;
+         gd.vr_eye_ready[vr_eye] = false;
+         gd.scene_texture = res_resolved;
+         gd.render_size = {w, h};
+         gd.render_texture_size = {resolved_desc.Width, resolved_desc.Height};
+         gd.upscale_output_size = {ow, oh};
+      }
+      else if (upscaling)
       {
          // The tonemap and the final pass pick the output resolution image up later this frame
          gd.frame_stats.upscaled_draws++;
@@ -1358,8 +1443,51 @@ class StarWarsSquadrons final : public Game
       target_texture->GetDesc(&target_desc);
       if (target_desc.Width != gd.render_texture_size.x || target_desc.Height != gd.render_texture_size.y)
          return false;
-      if (rtv_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM && rtv_desc.Format != DXGI_FORMAT_R10G10B10A2_TYPELESS && target_desc.Format != DXGI_FORMAT_R10G10B10A2_TYPELESS && target_desc.Format != DXGI_FORMAT_R10G10B10A2_UNORM)
+      // Flat: a 10 bit target. VR: the eye image is 8 bit RGBA.
+      const auto is_10bit = [](DXGI_FORMAT f) { return f == DXGI_FORMAT_R10G10B10A2_UNORM || f == DXGI_FORMAT_R10G10B10A2_TYPELESS; };
+      const auto is_8bit = [](DXGI_FORMAT f) { return f == DXGI_FORMAT_R8G8B8A8_TYPELESS || f == DXGI_FORMAT_R8G8B8A8_UNORM || f == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB; };
+      if (!is_10bit(rtv_desc.Format) && !is_10bit(target_desc.Format) && !(gd.vr_up_eye >= 0 && (is_8bit(rtv_desc.Format) || is_8bit(target_desc.Format))))
          return false;
+      return true;
+   }
+
+   // DLSS's output + sharpening + the post-TAA draws (their delta at the render size, upsampled), at the output size into
+   // "gd.composed" (Luma_SWS_ComposeUpscaled.hlsl)
+   static bool ComposeUpscaled(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, ID3D11ShaderResourceView* dlss_output_srv)
+   {
+      ID3D11ComputeShader* compose_cs = FindNativeCS(device_data, CompileTimeStringHash("SWS Compose Upscaled CS"));
+      const uint2 out_size = gd.upscale_output_size;
+      if (!compose_cs || !dlss_output_srv || !gd.taa_copy_srv ||
+          !EnsureTexture(native_device, out_size, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS, gd.composed, std::addressof(gd.composed_srv), std::addressof(gd.composed_uav), nullptr))
+         return false;
+      DrawStateStack<DrawStateStackType::Compute> compute_state;
+      compute_state.Cache(context, device_data.uav_max_count);
+      const float cb_values[4] = {std::clamp(g_sharpness, 0.f, kMaxSharpness), float(gd.render_size.x) / float(gd.render_texture_size.x), float(gd.render_size.y) / float(gd.render_texture_size.y), float(g_upscale_debug_mode)};
+      if (!gd.compose_cb)
+      {
+         const CD3D11_BUFFER_DESC cb_desc(16, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT);
+         native_device->CreateBuffer(&cb_desc, nullptr, gd.compose_cb.put());
+      }
+      if (gd.compose_cb && memcmp(cb_values, gd.compose_cb_values, sizeof(cb_values)) != 0)
+      {
+         context->UpdateSubresource(gd.compose_cb.get(), 0, nullptr, cb_values, 0, 0);
+         memcpy(gd.compose_cb_values, cb_values, sizeof(cb_values));
+      }
+      context->CSSetShader(compose_cs, nullptr, 0);
+      ID3D11UnorderedAccessView* uavs[D3D11_1_UAV_SLOT_COUNT] = {gd.composed_uav.get()};
+      context->CSSetUnorderedAccessViews(0, device_data.uav_max_count, uavs, nullptr);
+      // Without post-TAA draws the TAA copy itself: the sprite delta is then 0
+      ID3D11ShaderResourceView* post_draws = (gd.post_draws_count > 0 && gd.post_draws_copy_srv) ? gd.post_draws_copy_srv.get() : gd.taa_copy_srv.get();
+      ID3D11ShaderResourceView* srvs[3] = {dlss_output_srv, post_draws, gd.taa_copy_srv.get()};
+      context->CSSetShaderResources(0, 3, srvs);
+      ID3D11SamplerState* sampler = device_data.sampler_state_linear.get();
+      context->CSSetSamplers(0, 1, &sampler);
+      ID3D11Buffer* cb = gd.compose_cb.get();
+      context->CSSetConstantBuffers(0, 1, &cb);
+      context->Dispatch((out_size.x + 7) / 8, (out_size.y + 7) / 8, 1);
+      ID3D11UnorderedAccessView* null_uavs[D3D11_1_UAV_SLOT_COUNT] = {};
+      context->CSSetUnorderedAccessViews(0, device_data.uav_max_count, null_uavs, nullptr);
+      compute_state.Restore(context);
       return true;
    }
 
@@ -1553,6 +1681,290 @@ class StarWarsSquadrons final : public Game
       return true;
    }
 
+   // ---------------------------------------------------------------- VR upscaling ----------------------------------------------------------------
+   // Per eye, after its TAA (DLSS upscaled it into its own output): the post-TAA pass, the tonemap and the UI, then at the
+   // end of the frame the composition of both eyes into the side-by-side texture the game submits.
+
+   // Post-TAA draws before the tonemap: into the scene itself (lens flares, as in flat mode), or VR's full screen pass that
+   // reads the scene and writes a new render size scene the bloom and tonemap then use. Snapshot right after it: the
+   // delta to the TAA output is added (upsampled) to the DLSS image.
+   static bool TryVRPostPass(ID3D11DeviceContext* context, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
+   {
+      if (original_draw == nullptr || !*original_draw || !gd.post_draws_copy)
+         return false;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11DepthStencilView> dsv;
+      context->OMGetRenderTargets(1, rtv.put(), dsv.put());
+      if (!rtv)
+         return false;
+      ComPtr<ID3D11Resource> target;
+      rtv->GetResource(target.put());
+      if (target.get() == gd.scene_texture.get())
+      {
+         (*original_draw)();
+         context->CopySubresourceRegion(gd.post_draws_copy.get(), 0, 0, 0, 0, target.get(), 0, nullptr);
+         gd.post_draws_count++;
+         gd.frame_stats.post_taa_draws++;
+         return true;
+      }
+      ComPtr<ID3D11ShaderResourceView> srv;
+      context->PSGetShaderResources(0, 1, srv.put());
+      if (!srv)
+         return false;
+      ComPtr<ID3D11Resource> source;
+      srv->GetResource(source.put());
+      if (source.get() != gd.scene_texture.get())
+         return false;
+      ComPtr<ID3D11Texture2D> target_texture;
+      if (FAILED(target->QueryInterface(target_texture.put())))
+         return false;
+      D3D11_TEXTURE2D_DESC target_desc, copy_desc;
+      target_texture->GetDesc(&target_desc);
+      gd.post_draws_copy->GetDesc(&copy_desc);
+      // Same size and format as the scene (the exposure and bloom pyramid draws read the scene into smaller targets)
+      if (target_desc.Width != copy_desc.Width || target_desc.Height != copy_desc.Height || target_desc.Format != copy_desc.Format)
+         return false;
+      (*original_draw)();
+      context->CopySubresourceRegion(gd.post_draws_copy.get(), 0, 0, 0, 0, target.get(), 0, nullptr);
+      gd.post_draws_count++;
+      gd.frame_stats.post_taa_draws++;
+      gd.scene_texture = target; // the tonemap reads this one
+      return true;
+   }
+
+   // The eye's tonemap: the native draw, then again at the target size on the composed DLSS image, into our eye image
+   static bool TryVRUpscaleTonemap(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
+   {
+      if (original_draw == nullptr || !*original_draw)
+         return false;
+      const int eye = gd.vr_up_eye;
+      ComPtr<ID3D11Resource> target;
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      if (eye < 0 || !IsTonemapDraw(context, gd, target, rtv_desc))
+         return false;
+      ComPtr<ID3D11Texture2D> target_texture;
+      if (FAILED(target->QueryInterface(target_texture.put())))
+         return false;
+      D3D11_TEXTURE2D_DESC target_desc;
+      target_texture->GetDesc(&target_desc);
+      const uint2 out_size = gd.upscale_output_size;
+      // Our eye image: the game's eye image format (typeless, for its RTV and SRV formats), at the target size
+      D3D11_TEXTURE2D_DESC eye_desc = {};
+      if (gd.vr_eye_image[eye])
+         gd.vr_eye_image[eye]->GetDesc(&eye_desc);
+      if (!gd.vr_eye_image[eye] || eye_desc.Width != out_size.x || eye_desc.Height != out_size.y || eye_desc.Format != target_desc.Format || gd.vr_eye_image_rtv_format[eye] != rtv_desc.Format)
+      {
+         gd.vr_eye_image[eye].reset();
+         gd.vr_eye_image_rtv[eye].reset();
+         gd.vr_eye_image_srv[eye].reset();
+         D3D11_TEXTURE2D_DESC desc = {};
+         desc.Width = out_size.x;
+         desc.Height = out_size.y;
+         desc.MipLevels = 1;
+         desc.ArraySize = 1;
+         desc.Format = target_desc.Format;
+         desc.SampleDesc.Count = 1;
+         desc.Usage = D3D11_USAGE_DEFAULT;
+         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, gd.vr_eye_image[eye].put())))
+            return false;
+         D3D11_RENDER_TARGET_VIEW_DESC view_desc = {};
+         view_desc.Format = rtv_desc.Format;
+         view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+         if (FAILED(native_device->CreateRenderTargetView(gd.vr_eye_image[eye].get(), &view_desc, gd.vr_eye_image_rtv[eye].put())))
+         {
+            gd.vr_eye_image[eye].reset();
+            return false;
+         }
+         gd.vr_eye_image_rtv_format[eye] = rtv_desc.Format;
+         gd.vr_eye_image_srv_format[eye] = DXGI_FORMAT_UNKNOWN; // created at the composition, in the game's SRV format
+      }
+
+      // The native tonemap first (render size, into the game's eye image: the mirror window still shows it)
+      (*original_draw)();
+      if (!ComposeUpscaled(native_device, context, device_data, gd, gd.vr_up_dlss_srv))
+         return true;
+      {
+         DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
+         graphics_state.Cache(context, device_data.uav_max_count);
+         ID3D11ShaderResourceView* composed = gd.composed_srv.get();
+         context->PSSetShaderResources(0, 1, &composed);
+         ID3D11RenderTargetView* target_view = gd.vr_eye_image_rtv[eye].get();
+         context->OMSetRenderTargets(1, &target_view, nullptr);
+         SetViewportFullscreen(context, out_size);
+         const D3D11_RECT scissor = {0, 0, LONG(out_size.x), LONG(out_size.y)};
+         context->RSSetScissorRects(1, &scissor);
+         (*original_draw)();
+         graphics_state.Restore(context);
+      }
+      gd.vr_game_eye_image[eye] = target;
+      gd.vr_eye_ready[eye] = true;
+      gd.vr_up_tonemapped = true;
+      gd.frame_stats.vr_eyes_upscaled++;
+      return true;
+   }
+
+   // Draws into the game's eye image after its tonemap (the UI): again into our eye image, at the target size
+   static bool TryVRUpscaleUI(ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
+   {
+      const int eye = gd.vr_up_eye;
+      if (original_draw == nullptr || !*original_draw || eye < 0 || !gd.vr_eye_ready[eye])
+         return false;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11DepthStencilView> dsv;
+      context->OMGetRenderTargets(1, rtv.put(), dsv.put());
+      if (!rtv || dsv) // a render size depth buffer can't go with our target
+         return false;
+      ComPtr<ID3D11Resource> target;
+      rtv->GetResource(target.put());
+      if (target.get() != gd.vr_game_eye_image[eye].get())
+         return false;
+      (*original_draw)();
+      DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
+      graphics_state.Cache(context, device_data.uav_max_count);
+      ID3D11RenderTargetView* target_view = gd.vr_eye_image_rtv[eye].get();
+      context->OMSetRenderTargets(1, &target_view, nullptr);
+      SetViewportFullscreen(context, gd.upscale_output_size);
+      const D3D11_RECT scissor = {0, 0, LONG(gd.upscale_output_size.x), LONG(gd.upscale_output_size.y)};
+      context->RSSetScissorRects(1, &scissor);
+      (*original_draw)();
+      graphics_state.Restore(context);
+      gd.frame_stats.vr_ui_upscaled++;
+      return true;
+   }
+
+   // A draw into a side-by-side texture we created enlarged: the game's viewport covers the size it asked for, so the draw
+   // is re-issued over the whole texture (its vertex shader places each eye in its half), with our eye image when ready
+   // (else the game's own, stretched like the compositor would)
+   static bool TryVRComposition(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
+   {
+      if (original_draw == nullptr || !*original_draw)
+         return false;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      context->OMGetRenderTargets(1, rtv.put(), nullptr);
+      if (!rtv)
+         return false;
+      ComPtr<ID3D11Resource> target;
+      rtv->GetResource(target.put());
+      uint2 sbs_size;
+      {
+         const std::lock_guard lock(gd.vr_sbs_mutex);
+         if (!gd.vr_sbs_textures.contains(reinterpret_cast<uint64_t>(target.get())))
+            return false;
+         sbs_size = gd.vr_sbs_size;
+      }
+      ComPtr<ID3D11ShaderResourceView> source_srv;
+      context->PSGetShaderResources(0, 1, source_srv.put());
+      ID3D11ShaderResourceView* replacement = nullptr;
+      if (source_srv)
+      {
+         ComPtr<ID3D11Resource> source;
+         source_srv->GetResource(source.put());
+         for (int eye = 0; eye < 2; ++eye)
+         {
+            if (!gd.vr_eye_ready[eye] || source.get() != gd.vr_game_eye_image[eye].get())
+               continue;
+            D3D11_SHADER_RESOURCE_VIEW_DESC game_desc;
+            source_srv->GetDesc(&game_desc);
+            if (!gd.vr_eye_image_srv[eye] || gd.vr_eye_image_srv_format[eye] != game_desc.Format)
+            {
+               gd.vr_eye_image_srv[eye].reset();
+               D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+               view_desc.Format = game_desc.Format;
+               view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+               view_desc.Texture2D.MipLevels = 1;
+               if (SUCCEEDED(native_device->CreateShaderResourceView(gd.vr_eye_image[eye].get(), &view_desc, gd.vr_eye_image_srv[eye].put())))
+                  gd.vr_eye_image_srv_format[eye] = game_desc.Format;
+            }
+            replacement = gd.vr_eye_image_srv[eye].get();
+            break;
+         }
+      }
+      DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
+      graphics_state.Cache(context, device_data.uav_max_count);
+      if (replacement)
+         context->PSSetShaderResources(0, 1, &replacement);
+      SetViewportFullscreen(context, sbs_size);
+      const D3D11_RECT scissor = {0, 0, LONG(sbs_size.x), LONG(sbs_size.y)};
+      context->RSSetScissorRects(1, &scissor);
+      (*original_draw)();
+      graphics_state.Restore(context);
+      gd.frame_stats.vr_compositions++;
+      if (replacement)
+         gd.frame_stats.vr_compositions_upscaled++;
+      return true;
+   }
+
+   // The runtime's recommended eye size, queried once VR is up (ReShade logs every OpenVR interface query: not every frame)
+   // "now": skip the retry delay (a resource creation that may be the side-by-side texture can't wait)
+   static void UpdateVRTarget(StarWarsSquadronsGameDeviceData& gd, bool now_if_unknown = false)
+   {
+      if (gd.vr_target_w.load() != 0)
+         return;
+      const uint64_t now = GetTickCount64();
+      if (!now_if_unknown && gd.vr_target_query_tick != 0 && now - gd.vr_target_query_tick < 5000)
+         return;
+      gd.vr_target_query_tick = now;
+      uint32_t w = 0, h = 0;
+      if (QueryVRRecommendedSize(w, h))
+      {
+         gd.vr_target_w = w;
+         gd.vr_target_h = h;
+      }
+   }
+
+   // The game's side-by-side texture (both eyes, what it submits) is created at the target size when it renders below it:
+   // an 8 bit RGBA render target twice an eye's width (the eye's aspect ratio being the target's), smaller than the target
+   static inline thread_local bool tls_vr_sbs_pending = false;
+   static bool OnCreateResourceVR(reshade::api::device* device, reshade::api::resource_desc& desc, reshade::api::subresource_data* initial_data, reshade::api::resource_usage initial_state)
+   {
+      tls_vr_sbs_pending = false;
+      if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.format != reshade::api::format::r8g8b8a8_typeless || desc.texture.depth_or_layers != 1 || desc.texture.levels != 1 ||
+          desc.texture.samples != 1 || (desc.usage & reshade::api::resource_usage::render_target) == 0 || desc.texture.width % 2 != 0 || desc.texture.height == 0)
+         return false;
+      const float ratio = float(desc.texture.width) / float(desc.texture.height);
+      if (ratio < 1.6f || ratio > 2.4f)
+         return false;
+      DeviceData* device_data = device->get_private_data<DeviceData>();
+      if (!device_data || !device_data->game || device_data->sr_type == SR::Type::None)
+         return false;
+      auto& gd = *static_cast<StarWarsSquadronsGameDeviceData*>(device_data->game);
+      UpdateVRTarget(gd, true);
+      const uint32_t tw = gd.vr_target_w.load(), th = gd.vr_target_h.load();
+      if (tw == 0 || th == 0)
+         return false;
+      const uint32_t eye_w = desc.texture.width / 2, eye_h = desc.texture.height;
+      const float target_aspect = float(tw) / float(th);
+      if (std::fabs(float(eye_w) / float(eye_h) - target_aspect) > 0.01f * target_aspect || eye_h + 8 > th || eye_h * 4 < th)
+         return false;
+      {
+         const std::lock_guard lock(gd.vr_sbs_mutex);
+         gd.vr_sbs_game_size = {desc.texture.width, desc.texture.height};
+         gd.vr_sbs_size = {tw * 2, th};
+      }
+      desc.texture.width = tw * 2;
+      desc.texture.height = th;
+      tls_vr_sbs_pending = true;
+      return true;
+   }
+
+   static void OnInitResourceVR(reshade::api::device* device, const reshade::api::resource_desc& desc, const reshade::api::subresource_data* initial_data, reshade::api::resource_usage initial_state, reshade::api::resource resource)
+   {
+      if (!std::exchange(tls_vr_sbs_pending, false))
+         return;
+      DeviceData* device_data = device->get_private_data<DeviceData>();
+      if (!device_data || !device_data->game || resource.handle == 0)
+         return;
+      auto& gd = *static_cast<StarWarsSquadronsGameDeviceData*>(device_data->game);
+      char line[160];
+      {
+         const std::lock_guard lock(gd.vr_sbs_mutex);
+         gd.vr_sbs_textures.insert(resource.handle);
+         snprintf(line, sizeof(line), "side-by-side texture enlarged: %ux%u -> %ux%u", gd.vr_sbs_game_size.x, gd.vr_sbs_game_size.y, desc.texture.width, desc.texture.height);
+      }
+      VRDiagWrite(line);
+   }
+
    static void LogDrawOrDispatch(ID3D11DeviceContext* context, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& hashes)
    {
       const bool compute = (stages & reshade::api::shader_stage::compute) != 0;
@@ -1741,6 +2153,22 @@ class StarWarsSquadrons final : public Game
       snprintf(mode, sizeof(mode), "\r\n      VR mode %s (eye %ux%u, camera distance %.4f), DLSS eye draws last frame %u, DLSS failures %u", gd.vr_mode ? "ON" : "off", gd.vr_eye_size.x, gd.vr_eye_size.y,
          gd.vr_camera_distance, gd.last_frame_stats.vr_eye_draws, gd.last_frame_stats.sr_failures);
       text += mode;
+      {
+         uint2 sbs_game, sbs;
+         size_t sbs_count;
+         {
+            const std::lock_guard lock_sbs(gd.vr_sbs_mutex);
+            sbs_game = gd.vr_sbs_game_size;
+            sbs = gd.vr_sbs_size;
+            sbs_count = gd.vr_sbs_textures.size();
+         }
+         const auto& ls = gd.last_frame_stats;
+         char up[320];
+         snprintf(up, sizeof(up), "\r\n      VR target %ux%u, side-by-side enlarged %zu (%ux%u -> %ux%u); last frame: DLSS upscaled %u, post-TAA %u, tonemaps %u, UI %u, compositions %u (with DLSS %u), incomplete %u",
+            gd.vr_target_w.load(), gd.vr_target_h.load(), sbs_count, sbs_game.x, sbs_game.y, sbs.x, sbs.y, ls.upscaled_draws, ls.post_taa_draws, ls.vr_eyes_upscaled, ls.vr_ui_upscaled, ls.vr_compositions,
+            ls.vr_compositions_upscaled, ls.upscale_incomplete);
+         text += up;
+      }
       // Frame pacing: the window's Present (a mirror in VR) blocking means it waits for the monitor
       if (gd.present_block_count > 0 && gd.frame_interval_count > 0)
       {
@@ -2037,6 +2465,8 @@ public:
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
+      reshade::register_event<reshade::addon_event::create_resource>(OnCreateResourceVR);
+      reshade::register_event<reshade::addon_event::init_resource>(OnInitResourceVR);
       // VR diagnostics and the frame log (every present, including ReShade's VR swapchain, which Core ignores)
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitAnySwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroyAnySwapchain);
@@ -2069,6 +2499,32 @@ public:
       if (is_custom_pass)
          return DrawOrDispatchOverrideType::None;
       auto& gd = GetGameDeviceData(device_data);
+
+      // VR upscaling: the side-by-side composition into an enlarged texture, and the current eye's chain after its TAA
+      if ((stages & reshade::api::shader_stage::pixel) != 0 && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
+      {
+         bool any_sbs;
+         {
+            const std::lock_guard lock(gd.vr_sbs_mutex);
+            any_sbs = !gd.vr_sbs_textures.empty();
+         }
+         if (any_sbs && TryVRComposition(native_device, native_device_context, device_data, gd, original_draw_dispatch_func))
+            return DrawOrDispatchOverrideType::Replaced;
+         if (gd.vr_up_eye >= 0)
+         {
+            if (!gd.vr_up_tonemapped)
+            {
+               if (TryVRPostPass(native_device_context, gd, original_draw_dispatch_func))
+                  return DrawOrDispatchOverrideType::Replaced;
+               if (TryVRUpscaleTonemap(native_device, native_device_context, device_data, gd, original_draw_dispatch_func))
+                  return DrawOrDispatchOverrideType::Replaced;
+            }
+            else if (TryVRUpscaleUI(native_device_context, device_data, gd, original_draw_dispatch_func))
+            {
+               return DrawOrDispatchOverrideType::Replaced;
+            }
+         }
+      }
 
       // Upscaling: after DLSS ran this frame, redirect the tonemap and the final pass to the output resolution image
       if (gd.upscaling_frame && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
@@ -2157,6 +2613,15 @@ public:
       device_data.has_drawn_sr = false;
       gd.sr_active = device_data.sr_type != SR::Type::None && !device_data.sr_suppressed;
       UpdateVRMode(gd);
+      // VR upscaling: the eyes start over next frame; the target size is known once OpenVR is up
+      if (gd.vr_up_eye >= 0 && !gd.vr_up_tonemapped)
+         gd.frame_stats.upscale_incomplete++;
+      gd.vr_up_eye = -1;
+      gd.vr_up_tonemapped = false;
+      gd.vr_up_dlss_srv = nullptr;
+      gd.vr_eye_ready[0] = gd.vr_eye_ready[1] = false;
+      if (gd.vr_mode)
+         UpdateVRTarget(gd);
       {
          ComPtr<ID3D11DeviceContext> immediate_context;
          native_device->GetImmediateContext(immediate_context.put());
@@ -2220,7 +2685,12 @@ public:
       ImGui::NewLine();
       ImGui::Text("%s", kModDisplayName);
       const bool dlss_selected = device_data.sr_type == SR::Type::DLSS;
-      if (gd.vr_mode && dlss_selected && s.vr_eye_draws >= 2)
+      if (gd.vr_mode && dlss_selected && s.vr_eye_draws >= 2 && s.vr_compositions_upscaled >= 2)
+         ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active in VR (upscaling per eye %ux%u -> %ux%u, %.0f%%)", gd.vr_eye_size.x, gd.vr_eye_size.y, gd.upscale_output_size.x, gd.upscale_output_size.y,
+            100.f * float(gd.vr_eye_size.x) / float((std::max)(gd.upscale_output_size.x, 1u)));
+      else if (gd.vr_mode && dlss_selected && s.vr_eye_draws >= 2 && s.upscaled_draws > 0)
+         ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: DLSS upscaling in VR incomplete (tonemaps %u, UI %u, compositions %u/%u) - see diagnostics.", s.vr_eyes_upscaled, s.vr_ui_upscaled, s.vr_compositions_upscaled, s.vr_compositions);
+      else if (gd.vr_mode && dlss_selected && s.vr_eye_draws >= 2)
          ImGui::TextColored(ImVec4(0.3f, 1.f, 0.3f, 1.f), "Status: DLSS active in VR (DLAA per eye, %ux%u)", gd.vr_eye_size.x, gd.vr_eye_size.y);
       else if (gd.vr_mode && dlss_selected)
          ImGui::TextColored(ImVec4(1.f, 0.4f, 0.4f, 1.f), "Status: VR detected (eye %ux%u), DLSS on %u of 2 eyes - see diagnostics.", gd.vr_eye_size.x, gd.vr_eye_size.y, s.vr_eye_draws);
