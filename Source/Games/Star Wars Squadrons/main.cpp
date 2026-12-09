@@ -596,6 +596,94 @@ namespace
       return width >= 64 && height >= 64 && width <= 16384 && height <= 16384;
    }
 
+   // ---- OpenVR submit: our own side-by-side texture in place of the game's ----
+   // With DLSS upscaling the eyes are composed at the target size into a texture of ours (see "TryVRComposition"); the
+   // game's own side-by-side texture keeps its size (enlarging it at creation also caught the presentations' G-buffer, whose
+   // depth buffer then no longer matched: the ships weren't drawn). "IVRCompositor::Submit" is hooked in the compositor's
+   // vtable (index 5 in every IVRCompositor version) and gets ours, with the game's (relative) bounds, when both eyes of
+   // this frame were composed into it.
+   struct VRTextureMin // vr::Texture_t
+   {
+      void* handle;
+      int32_t type;        // vr::ETextureType (0: DirectX)
+      int32_t color_space; // vr::EColorSpace
+   };
+   using VRSubmitFn = int32_t (*)(void* self, int32_t eye, const VRTextureMin* texture, const void* bounds, int32_t flags);
+   constexpr int kVRSubmitVTableIndex = 5;
+   constexpr int32_t kVRSubmitTextureWithPose = 0x08, kVRSubmitTextureWithDepth = 0x10;
+   std::atomic<VRSubmitFn> g_vr_submit_original = nullptr;
+   std::mutex g_vr_submit_mutex;
+   std::unordered_map<void*, ComPtr<ID3D11Texture2D>> g_vr_submit_replacements; // this frame: game texture -> ours
+   std::atomic<uint32_t> g_vr_submits_seen = 0;     // through our hook (since start)
+   std::atomic<uint32_t> g_vr_submits_replaced = 0; // ... with our texture
+
+   int32_t VRSubmitHook(void* self, int32_t eye, const VRTextureMin* texture, const void* bounds, int32_t flags)
+   {
+      const VRSubmitFn original = g_vr_submit_original.load();
+      g_vr_submits_seen++;
+      ComPtr<ID3D11Texture2D> replacement;
+      if (texture && texture->type == 0 && texture->handle)
+      {
+         const std::lock_guard lock(g_vr_submit_mutex);
+         const auto it = g_vr_submit_replacements.find(texture->handle);
+         if (it != g_vr_submit_replacements.end())
+            replacement = it->second;
+      }
+      if (!replacement)
+         return original(self, eye, texture, bounds, flags);
+      g_vr_submits_replaced++;
+      if ((flags & (kVRSubmitTextureWithPose | kVRSubmitTextureWithDepth)) == 0)
+      {
+         VRTextureMin copy = *texture;
+         copy.handle = replacement.get();
+         return original(self, eye, &copy, bounds, flags);
+      }
+      // Larger structures (pose/depth after the texture): swapped in place for the call
+      auto* writable = const_cast<VRTextureMin*>(texture);
+      void* const game_handle = writable->handle;
+      writable->handle = replacement.get();
+      const int32_t result = original(self, eye, texture, bounds, flags);
+      writable->handle = game_handle;
+      return result;
+   }
+
+   // Through the game's openvr_api.dll, once OpenVR is up (again after the game restarts it: the runtime's vtable may change)
+   // 0: failed, 1: already in place, 2: installed now
+   int InstallVRSubmitHook()
+   {
+      const HMODULE openvr = GetModuleHandleW(L"openvr_api.dll");
+      if (!openvr)
+         return 0;
+      using GetGenericInterfaceFn = void*(__cdecl*)(const char*, int*);
+      const auto get_generic_interface = reinterpret_cast<GetGenericInterfaceFn>(GetProcAddress(openvr, "VR_GetGenericInterface"));
+      if (!get_generic_interface)
+         return 0;
+      int error = 0;
+      void* compositor = get_generic_interface("IVRCompositor_026", &error); // the version the game asks for
+      if (!compositor || error != 0)
+         return 0;
+      void** vtable = *reinterpret_cast<void***>(compositor);
+      void* const hook = reinterpret_cast<void*>(&VRSubmitHook);
+      if (vtable[kVRSubmitVTableIndex] == hook)
+         return 1;
+      DWORD old_protect = 0;
+      if (!VirtualProtect(&vtable[kVRSubmitVTableIndex], sizeof(void*), PAGE_READWRITE, &old_protect))
+         return 0;
+      g_vr_submit_original = reinterpret_cast<VRSubmitFn>(vtable[kVRSubmitVTableIndex]);
+      vtable[kVRSubmitVTableIndex] = hook;
+      VirtualProtect(&vtable[kVRSubmitVTableIndex], sizeof(void*), old_protect, &old_protect);
+      return 2;
+   }
+   bool VRSubmitHookInstalled()
+   {
+      return g_vr_submit_original.load() != nullptr;
+   }
+   void ClearVRSubmitReplacements()
+   {
+      const std::lock_guard lock(g_vr_submit_mutex);
+      g_vr_submit_replacements.clear();
+   }
+
    // The camera position in world space: the projection maps it to (0, 0, z, 0) (its 4th column is (0, 0, z, 0), also
    // for the asymmetric per-eye frustums of VR), so it is inverse(VP) * (0, 0, 1, 0), dehomogenized.
    bool CameraPosition(const float* inv_view_projection, bool registers_are_rows, float (&out)[3])
@@ -703,8 +791,9 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
       uint32_t vr_eyes_upscaled = 0;   // eyes whose tonemap was re-run at the target size
       uint32_t vr_ui_upscaled = 0;     // UI draws re-run into our eye images
       uint32_t vr_ui_fallbacks = 0;    // eyes left to the game's image (UI constants unreadable or an unknown draw)
-      uint32_t vr_compositions = 0;    // side-by-side composition draws re-issued (enlarged texture)
+      uint32_t vr_compositions = 0;    // side-by-side composition draws also drawn into our twin texture
       uint32_t vr_compositions_upscaled = 0; // ... with our eye image
+      uint32_t vr_cinema_upscaled = 0; // presentation "cinema" projections re-run at the target size
    };
    Stats frame_stats;      // being accumulated this frame
    Stats last_frame_stats; // shown
@@ -752,16 +841,30 @@ struct StarWarsSquadronsGameDeviceData final : public GameDeviceData
    // ---- VR upscaling (the game's VR resolution scale below 100%) ----
    // The game renders each eye at its scale x the runtime's recommended size and submits them at that size (the compositor
    // stretches them). With DLSS, each eye is upscaled to the recommended size ("vr_target_size"): the eye's tonemap and UI
-   // are re-run at that size into our own eye images, and the game's side-by-side texture (the one it submits, with
-   // relative bounds) is created at that size too, so the composition draws our eye images into it.
+   // are re-run at that size into our own eye images, the composition draws them into a side-by-side texture of ours (a
+   // "twin" of the game's, at the target size) and the submit hook hands that one to the runtime (see "VRSubmitHook").
    std::atomic<uint32_t> vr_target_w = 0, vr_target_h = 0; // DLSS's VR target: the runtime's recommended eye size x the VR resolution factor (0: unknown)
    uint32_t vr_recommended_w = 0, vr_recommended_h = 0;    // the runtime's recommended eye size
    float vr_target_factor = 1.0f;                          // the factor applied (the setting, lowered if the texture limit requires it)
    uint64_t vr_target_query_tick = 0;
-   std::mutex vr_sbs_mutex;
-   std::unordered_set<uint64_t> vr_sbs_textures; // side-by-side textures created enlarged (handles)
-   uint2 vr_sbs_game_size = {0, 0};               // the size the game asked for (last one)
-   uint2 vr_sbs_size = {0, 0};                    // the size we created it at
+   struct VRTwin
+   {
+      ComPtr<ID3D11Texture2D> texture;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      DXGI_FORMAT rtv_format = DXGI_FORMAT_UNKNOWN;
+      uint8_t eyes_drawn = 0; // this frame (bit per eye): submitted in place of the game's only with both
+   };
+   std::mutex vr_twins_mutex;
+   std::unordered_map<uint64_t, VRTwin> vr_twins; // keyed by the game's side-by-side texture
+   uint2 vr_twin_game_size = {0, 0};              // the game's side-by-side texture (last composed)
+   // The submit hook: re-installed if OpenVR was restarted (no submits through it for a while)
+   uint64_t vr_hook_check_tick = 0;
+   uint32_t vr_hook_check_submits = 0;
+   uint32_t vr_hook_installs = 0;
+   // The presentations' "cinema" (a mono render projected on the UI cylinder into each eye image, "PS 9A5D520D"): re-run at
+   // the target size into our eye images. Eyes found so far this frame.
+   int vr_cinema_eyes = 0;
+   bool vr_game_eye_frame[2] = {}; // this frame: "vr_game_eye_image" is this frame's eye image (tonemap or cinema re-run)
    // This frame's eye being processed after its TAA (-1: none), and what its chain has done so far
    int vr_up_eye = -1;
    bool vr_up_tonemapped = false;
@@ -975,9 +1078,15 @@ class StarWarsSquadrons final : public Game
       }
       gd.small_cb_shadows.erase(resource.handle);
       gd.wanted_cb_handles.erase(resource.handle);
+      bool had_twin;
       {
-         const std::lock_guard lock_sbs(gd.vr_sbs_mutex);
-         gd.vr_sbs_textures.erase(resource.handle);
+         const std::lock_guard lock_twins(gd.vr_twins_mutex);
+         had_twin = gd.vr_twins.erase(resource.handle) != 0;
+      }
+      if (had_twin)
+      {
+         const std::lock_guard lock_submit(g_vr_submit_mutex);
+         g_vr_submit_replacements.erase(reinterpret_cast<void*>(resource.handle));
       }
    }
 
@@ -1366,21 +1475,16 @@ class StarWarsSquadrons final : public Game
       // Above the target (supersampling lowered live below the game's render scale): DLAA at the game's size, downsampled
       const bool above_target = main_aspect && w >= out_w && h >= out_h && w <= display_w * 4 && h <= display_h * 4;
       // VR eyes (the desktop window is only a mirror): upscaled to the runtime's recommended eye size when the game renders
-      // below it and the side-by-side texture it submits was created at that size (see "OnCreateResourceVR"), else DLAA in
-      // place at the eye's render size
+      // below it and the submit hook is in place (the runtime then gets our side-by-side texture, see "VRSubmitHook"), else
+      // DLAA in place at the eye's render size
       bool vr_upscale = false;
       uint32_t vr_out_w = 0, vr_out_h = 0;
       if (vr_eye >= 0)
       {
          vr_out_w = gd.vr_target_w.load();
          vr_out_h = gd.vr_target_h.load();
-         bool sbs_ready = false;
-         {
-            const std::lock_guard lock(gd.vr_sbs_mutex);
-            sbs_ready = !gd.vr_sbs_textures.empty() && gd.vr_sbs_size.x == vr_out_w * 2 && gd.vr_sbs_size.y == vr_out_h;
-         }
          const float vr_aspect = float(vr_out_w) / float((std::max)(vr_out_h, 1u));
-         vr_upscale = sbs_ready && vr_out_w > 0 && w < vr_out_w && h < vr_out_h && w * 4 >= vr_out_w && h * 4 >= vr_out_h && std::fabs(float(w) / float(h) - vr_aspect) < 0.03f * vr_aspect &&
+         vr_upscale = VRSubmitHookInstalled() && vr_out_w > 0 && w < vr_out_w && h < vr_out_h && w * 4 >= vr_out_w && h * 4 >= vr_out_h && std::fabs(float(w) / float(h) - vr_aspect) < 0.03f * vr_aspect &&
                       FindNativeCS(device_data, CompileTimeStringHash("SWS Compose Upscaled CS")) != nullptr;
       }
       const bool in_place = (vr_eye >= 0 && !vr_upscale) || (vr_eye < 0 && (near_target || above_target || (ss <= 1.0f && near_display)));
@@ -2028,6 +2132,41 @@ class StarWarsSquadrons final : public Game
       return true;
    }
 
+   // Our eye image: the game's eye image format (typeless, for its RTV and SRV formats), at the target size
+   static bool EnsureVREyeImage(ID3D11Device* native_device, StarWarsSquadronsGameDeviceData& gd, int eye, DXGI_FORMAT format, DXGI_FORMAT rtv_format, uint2 size)
+   {
+      D3D11_TEXTURE2D_DESC eye_desc = {};
+      if (gd.vr_eye_image[eye])
+         gd.vr_eye_image[eye]->GetDesc(&eye_desc);
+      if (gd.vr_eye_image[eye] && eye_desc.Width == size.x && eye_desc.Height == size.y && eye_desc.Format == format && gd.vr_eye_image_rtv_format[eye] == rtv_format)
+         return true;
+      gd.vr_eye_image[eye].reset();
+      gd.vr_eye_image_rtv[eye].reset();
+      gd.vr_eye_image_srv[eye].reset();
+      D3D11_TEXTURE2D_DESC desc = {};
+      desc.Width = size.x;
+      desc.Height = size.y;
+      desc.MipLevels = 1;
+      desc.ArraySize = 1;
+      desc.Format = format;
+      desc.SampleDesc.Count = 1;
+      desc.Usage = D3D11_USAGE_DEFAULT;
+      desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+      if (FAILED(native_device->CreateTexture2D(&desc, nullptr, gd.vr_eye_image[eye].put())))
+         return false;
+      D3D11_RENDER_TARGET_VIEW_DESC view_desc = {};
+      view_desc.Format = rtv_format;
+      view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+      if (FAILED(native_device->CreateRenderTargetView(gd.vr_eye_image[eye].get(), &view_desc, gd.vr_eye_image_rtv[eye].put())))
+      {
+         gd.vr_eye_image[eye].reset();
+         return false;
+      }
+      gd.vr_eye_image_rtv_format[eye] = rtv_format;
+      gd.vr_eye_image_srv_format[eye] = DXGI_FORMAT_UNKNOWN; // created at the composition, in the game's SRV format
+      return true;
+   }
+
    // The eye's tonemap: the native draw, then again at the target size on the composed DLSS image, into our eye image
    static bool TryVRUpscaleTonemap(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
    {
@@ -2044,40 +2183,14 @@ class StarWarsSquadrons final : public Game
       D3D11_TEXTURE2D_DESC target_desc;
       target_texture->GetDesc(&target_desc);
       const uint2 out_size = gd.upscale_output_size;
-      // Our eye image: the game's eye image format (typeless, for its RTV and SRV formats), at the target size
-      D3D11_TEXTURE2D_DESC eye_desc = {};
-      if (gd.vr_eye_image[eye])
-         gd.vr_eye_image[eye]->GetDesc(&eye_desc);
-      if (!gd.vr_eye_image[eye] || eye_desc.Width != out_size.x || eye_desc.Height != out_size.y || eye_desc.Format != target_desc.Format || gd.vr_eye_image_rtv_format[eye] != rtv_desc.Format)
-      {
-         gd.vr_eye_image[eye].reset();
-         gd.vr_eye_image_rtv[eye].reset();
-         gd.vr_eye_image_srv[eye].reset();
-         D3D11_TEXTURE2D_DESC desc = {};
-         desc.Width = out_size.x;
-         desc.Height = out_size.y;
-         desc.MipLevels = 1;
-         desc.ArraySize = 1;
-         desc.Format = target_desc.Format;
-         desc.SampleDesc.Count = 1;
-         desc.Usage = D3D11_USAGE_DEFAULT;
-         desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-         if (FAILED(native_device->CreateTexture2D(&desc, nullptr, gd.vr_eye_image[eye].put())))
-            return false;
-         D3D11_RENDER_TARGET_VIEW_DESC view_desc = {};
-         view_desc.Format = rtv_desc.Format;
-         view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
-         if (FAILED(native_device->CreateRenderTargetView(gd.vr_eye_image[eye].get(), &view_desc, gd.vr_eye_image_rtv[eye].put())))
-         {
-            gd.vr_eye_image[eye].reset();
-            return false;
-         }
-         gd.vr_eye_image_rtv_format[eye] = rtv_desc.Format;
-         gd.vr_eye_image_srv_format[eye] = DXGI_FORMAT_UNKNOWN; // created at the composition, in the game's SRV format
-      }
+      if (!EnsureVREyeImage(native_device, gd, eye, target_desc.Format, rtv_desc.Format, out_size))
+         return false;
 
       // The native tonemap first (render size, into the game's eye image: the mirror window still shows it)
       (*original_draw)();
+      // From here on the composition knows this eye's image (stretched into our side-by-side texture if not ready)
+      gd.vr_game_eye_image[eye] = target;
+      gd.vr_game_eye_frame[eye] = true;
       if (!ComposeUpscaled(native_device, context, device_data, gd, gd.vr_up_dlss_srv))
          return true;
       {
@@ -2093,7 +2206,6 @@ class StarWarsSquadrons final : public Game
          (*original_draw)();
          graphics_state.Restore(context);
       }
-      gd.vr_game_eye_image[eye] = target;
       gd.vr_eye_ready[eye] = true;
       gd.vr_up_tonemapped = true;
       gd.frame_stats.vr_eyes_upscaled++;
@@ -2177,76 +2289,255 @@ class StarWarsSquadrons final : public Game
       return true;
    }
 
-   // A draw into a side-by-side texture we created enlarged: the game's viewport covers the size it asked for, so the draw
-   // is re-issued over the whole texture (its vertex shader places each eye in its half), with our eye image when ready
-   // (else the game's own, stretched like the compositor would)
+   // The side-by-side composition: a draw from one of this frame's game eye images into a texture twice its width (the one the
+   // game submits). The native draw runs (the game's texture stays valid: fallback when the submit hook misses a frame), then
+   // the same draw into our "twin" of that texture at the target size, over its whole area (the vertex shader places each eye
+   // in its half), with our eye image when ready (else the game's own, stretched like the compositor would). Once both eyes
+   // are in it, the submit hook hands the twin to the runtime in place of the game's texture.
    static bool TryVRComposition(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, std::function<void()>* original_draw)
    {
-      if (original_draw == nullptr || !*original_draw)
+      if (original_draw == nullptr || !*original_draw || (!gd.vr_game_eye_frame[0] && !gd.vr_game_eye_frame[1]))
+         return false;
+      const uint32_t tw = gd.vr_target_w.load(), th = gd.vr_target_h.load();
+      if (tw == 0 || th == 0)
          return false;
       ComPtr<ID3D11RenderTargetView> rtv;
-      context->OMGetRenderTargets(1, rtv.put(), nullptr);
-      if (!rtv)
+      ComPtr<ID3D11DepthStencilView> dsv;
+      context->OMGetRenderTargets(1, rtv.put(), dsv.put());
+      if (!rtv || dsv)
          return false;
-      ComPtr<ID3D11Resource> target;
-      rtv->GetResource(target.put());
-      uint2 sbs_size;
-      {
-         const std::lock_guard lock(gd.vr_sbs_mutex);
-         if (!gd.vr_sbs_textures.contains(reinterpret_cast<uint64_t>(target.get())))
-            return false;
-         sbs_size = gd.vr_sbs_size;
-      }
       ComPtr<ID3D11ShaderResourceView> source_srv;
       context->PSGetShaderResources(0, 1, source_srv.put());
-      ID3D11ShaderResourceView* replacement = nullptr;
-      if (source_srv)
+      if (!source_srv)
+         return false;
+      ComPtr<ID3D11Resource> source;
+      source_srv->GetResource(source.put());
+      int eye = -1;
+      for (int i = 0; i < 2; ++i)
       {
-         ComPtr<ID3D11Resource> source;
-         source_srv->GetResource(source.put());
-         for (int eye = 0; eye < 2; ++eye)
+         if (gd.vr_game_eye_frame[i] && source.get() == gd.vr_game_eye_image[i].get())
          {
-            if (!gd.vr_eye_ready[eye] || source.get() != gd.vr_game_eye_image[eye].get())
-               continue;
-            D3D11_SHADER_RESOURCE_VIEW_DESC game_desc;
-            source_srv->GetDesc(&game_desc);
-            if (!gd.vr_eye_image_srv[eye] || gd.vr_eye_image_srv_format[eye] != game_desc.Format)
-            {
-               gd.vr_eye_image_srv[eye].reset();
-               D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
-               view_desc.Format = game_desc.Format;
-               view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
-               view_desc.Texture2D.MipLevels = 1;
-               if (SUCCEEDED(native_device->CreateShaderResourceView(gd.vr_eye_image[eye].get(), &view_desc, gd.vr_eye_image_srv[eye].put())))
-                  gd.vr_eye_image_srv_format[eye] = game_desc.Format;
-            }
-            replacement = gd.vr_eye_image_srv[eye].get();
+            eye = i;
             break;
          }
       }
-      DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
-      graphics_state.Cache(context, device_data.uav_max_count);
-      if (replacement)
-         context->PSSetShaderResources(0, 1, &replacement);
-      SetViewportFullscreen(context, sbs_size);
-      const D3D11_RECT scissor = {0, 0, LONG(sbs_size.x), LONG(sbs_size.y)};
-      context->RSSetScissorRects(1, &scissor);
+      if (eye < 0)
+         return false;
+      ComPtr<ID3D11Resource> target;
+      rtv->GetResource(target.put());
+      ComPtr<ID3D11Texture2D> target_texture, source_texture;
+      if (FAILED(target->QueryInterface(target_texture.put())) || FAILED(source->QueryInterface(source_texture.put())))
+         return false;
+      D3D11_TEXTURE2D_DESC target_desc, source_desc;
+      target_texture->GetDesc(&target_desc);
+      source_texture->GetDesc(&source_desc);
+      // Two eyes wide (the mirror window, also drawn from the left eye, is left alone)
+      if (target_desc.Width != source_desc.Width * 2 || target_desc.Height != source_desc.Height || target_desc.ArraySize != 1 || target_desc.SampleDesc.Count != 1)
+         return false;
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      rtv->GetDesc(&rtv_desc);
+
+      // Our twin: the game's format, at the target size
+      const uint2 twin_size = {tw * 2, th};
+      ComPtr<ID3D11Texture2D> twin_texture;
+      ComPtr<ID3D11RenderTargetView> twin_rtv;
+      {
+         const std::lock_guard lock(gd.vr_twins_mutex);
+         auto& twin = gd.vr_twins[reinterpret_cast<uint64_t>(target.get())];
+         D3D11_TEXTURE2D_DESC twin_desc = {};
+         if (twin.texture)
+            twin.texture->GetDesc(&twin_desc);
+         if (!twin.texture || twin_desc.Width != twin_size.x || twin_desc.Height != twin_size.y || twin_desc.Format != target_desc.Format || twin.rtv_format != rtv_desc.Format)
+         {
+            twin = {};
+            D3D11_TEXTURE2D_DESC desc = {};
+            desc.Width = twin_size.x;
+            desc.Height = twin_size.y;
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = target_desc.Format;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            desc.MiscFlags = target_desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED;
+            D3D11_RENDER_TARGET_VIEW_DESC view_desc = {};
+            view_desc.Format = rtv_desc.Format;
+            view_desc.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+            if (FAILED(native_device->CreateTexture2D(&desc, nullptr, twin.texture.put())) || FAILED(native_device->CreateRenderTargetView(twin.texture.get(), &view_desc, twin.rtv.put())))
+            {
+               gd.vr_twins.erase(reinterpret_cast<uint64_t>(target.get()));
+               return false;
+            }
+            twin.rtv_format = rtv_desc.Format;
+            char line[160];
+            snprintf(line, sizeof(line), "side-by-side twin created: game %ux%u -> ours %ux%u", target_desc.Width, target_desc.Height, twin_size.x, twin_size.y);
+            VRDiagWrite(line);
+         }
+         twin_texture = twin.texture;
+         twin_rtv = twin.rtv;
+         gd.vr_twin_game_size = {target_desc.Width, target_desc.Height};
+      }
+
+      ID3D11ShaderResourceView* replacement = nullptr;
+      if (gd.vr_eye_ready[eye] && gd.vr_eye_image[eye])
+      {
+         D3D11_SHADER_RESOURCE_VIEW_DESC game_desc;
+         source_srv->GetDesc(&game_desc);
+         if (!gd.vr_eye_image_srv[eye] || gd.vr_eye_image_srv_format[eye] != game_desc.Format)
+         {
+            gd.vr_eye_image_srv[eye].reset();
+            D3D11_SHADER_RESOURCE_VIEW_DESC view_desc = {};
+            view_desc.Format = game_desc.Format;
+            view_desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+            view_desc.Texture2D.MipLevels = 1;
+            if (SUCCEEDED(native_device->CreateShaderResourceView(gd.vr_eye_image[eye].get(), &view_desc, gd.vr_eye_image_srv[eye].put())))
+               gd.vr_eye_image_srv_format[eye] = game_desc.Format;
+         }
+         replacement = gd.vr_eye_image_srv[eye].get();
+      }
+
+      // The game's own composition first
       (*original_draw)();
-      graphics_state.Restore(context);
+      {
+         DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
+         graphics_state.Cache(context, device_data.uav_max_count);
+         if (replacement)
+            context->PSSetShaderResources(0, 1, &replacement);
+         ID3D11RenderTargetView* target_view = twin_rtv.get();
+         context->OMSetRenderTargets(1, &target_view, nullptr);
+         SetViewportFullscreen(context, twin_size);
+         const D3D11_RECT scissor = {0, 0, LONG(twin_size.x), LONG(twin_size.y)};
+         context->RSSetScissorRects(1, &scissor);
+         (*original_draw)();
+         graphics_state.Restore(context);
+      }
+      bool complete = false;
+      {
+         const std::lock_guard lock(gd.vr_twins_mutex);
+         const auto it = gd.vr_twins.find(reinterpret_cast<uint64_t>(target.get()));
+         if (it != gd.vr_twins.end())
+         {
+            it->second.eyes_drawn |= uint8_t(1u << eye);
+            complete = it->second.eyes_drawn == 3;
+         }
+      }
+      if (complete)
+      {
+         const std::lock_guard lock(g_vr_submit_mutex);
+         g_vr_submit_replacements[target.get()] = twin_texture;
+      }
       gd.frame_stats.vr_compositions++;
       if (replacement)
          gd.frame_stats.vr_compositions_upscaled++;
       return true;
    }
 
+   // The presentations (ship introductions): the game renders them mono into a "cinema" texture and projects it on the UI
+   // cylinder into each eye image ("PS 9A5D520D": a full screen triangle, the cinema and the UI overlay sampled with
+   // normalized coordinates from a ray/cylinder intersection, nothing tied to the render size). Without a TAA there is no
+   // DLSS, but the projection is re-run at the target size into our eye image: the cinema (2 eyes wide) keeps more detail
+   // than the eye render size shows of it. Any other draw into that eye image afterwards leaves the eye to the game's image.
+   static constexpr uint32_t kVRCinemaPixelShader = 0x9A5D520D;
+   static bool TryVRCinema(ID3D11Device* native_device, ID3D11DeviceContext* context, DeviceData& device_data, StarWarsSquadronsGameDeviceData& gd, uint32_t ps_hash, std::function<void()>* original_draw)
+   {
+      if (original_draw == nullptr || !*original_draw || !VRSubmitHookInstalled())
+         return false;
+      const uint32_t tw = gd.vr_target_w.load(), th = gd.vr_target_h.load();
+      if (tw == 0 || th == 0)
+         return false;
+      ComPtr<ID3D11RenderTargetView> rtv;
+      ComPtr<ID3D11DepthStencilView> dsv;
+      context->OMGetRenderTargets(1, rtv.put(), dsv.put());
+      if (!rtv)
+         return false;
+      ComPtr<ID3D11Resource> target;
+      rtv->GetResource(target.put());
+      int eye = -1;
+      for (int i = 0; i < gd.vr_cinema_eyes; ++i)
+      {
+         if (gd.vr_game_eye_frame[i] && target.get() == gd.vr_game_eye_image[i].get())
+            eye = i;
+      }
+      if (ps_hash != kVRCinemaPixelShader || dsv)
+      {
+         // Something else drawn over a cinema eye image: not re-runnable
+         if (eye >= 0 && gd.vr_eye_ready[eye])
+         {
+            gd.vr_eye_ready[eye] = false;
+            gd.vr_unknown_eye_draw_ps = ps_hash;
+            gd.frame_stats.vr_ui_fallbacks++;
+         }
+         return false;
+      }
+      if (eye < 0)
+      {
+         if (gd.vr_cinema_eyes >= 2)
+            return false;
+         eye = gd.vr_cinema_eyes;
+      }
+      ComPtr<ID3D11Texture2D> target_texture;
+      if (FAILED(target->QueryInterface(target_texture.put())))
+         return false;
+      D3D11_TEXTURE2D_DESC target_desc;
+      target_texture->GetDesc(&target_desc);
+      // An eye image below the target size, with its aspect ratio
+      const float target_aspect = float(tw) / float(th);
+      if (target_desc.Width >= tw || target_desc.Height >= th || target_desc.Height * 4 < th || target_desc.ArraySize != 1 || target_desc.SampleDesc.Count != 1 ||
+          std::fabs(float(target_desc.Width) / float(target_desc.Height) - target_aspect) > 0.01f * target_aspect)
+         return false;
+      D3D11_RENDER_TARGET_VIEW_DESC rtv_desc;
+      rtv->GetDesc(&rtv_desc);
+      const uint2 out_size = {tw, th};
+      if (!EnsureVREyeImage(native_device, gd, eye, target_desc.Format, rtv_desc.Format, out_size))
+         return false;
+      (*original_draw)();
+      {
+         DrawStateStack<DrawStateStackType::SimpleGraphics> graphics_state;
+         graphics_state.Cache(context, device_data.uav_max_count);
+         ID3D11RenderTargetView* target_view = gd.vr_eye_image_rtv[eye].get();
+         context->OMSetRenderTargets(1, &target_view, nullptr);
+         SetViewportFullscreen(context, out_size);
+         const D3D11_RECT scissor = {0, 0, LONG(out_size.x), LONG(out_size.y)};
+         context->RSSetScissorRects(1, &scissor);
+         (*original_draw)();
+         graphics_state.Restore(context);
+      }
+      if (eye == gd.vr_cinema_eyes)
+         gd.vr_cinema_eyes++;
+      gd.vr_game_eye_image[eye] = target;
+      gd.vr_game_eye_frame[eye] = true;
+      gd.vr_eye_ready[eye] = true;
+      gd.frame_stats.vr_cinema_upscaled++;
+      return true;
+   }
+
+   // The submit hook, once OpenVR is up, and again if no submit went through it for a few seconds in VR (the game restarted
+   // OpenVR: the runtime's vtable may be a new one). Rate limited: ReShade logs every OpenVR interface query.
+   static void UpdateVRSubmitHook(StarWarsSquadronsGameDeviceData& gd)
+   {
+      if (gd.vr_target_w.load() == 0)
+         return;
+      const uint64_t now = GetTickCount64();
+      if (gd.vr_hook_check_tick != 0 && now - gd.vr_hook_check_tick < 3000)
+         return;
+      const uint32_t submits = g_vr_submits_seen.load();
+      const bool check = !VRSubmitHookInstalled() || submits == gd.vr_hook_check_submits;
+      gd.vr_hook_check_tick = now;
+      gd.vr_hook_check_submits = submits;
+      if (check && InstallVRSubmitHook() == 2)
+      {
+         gd.vr_hook_installs++;
+         VRDiagWrite("OpenVR submit hook installed (IVRCompositor_026::Submit)");
+      }
+   }
+
    // The runtime's recommended eye size, queried once VR is up (ReShade logs every OpenVR interface query: not every frame)
-   // "now": skip the retry delay (a resource creation that may be the side-by-side texture can't wait)
-   static void UpdateVRTarget(StarWarsSquadronsGameDeviceData& gd, bool now_if_unknown = false)
+   static void UpdateVRTarget(StarWarsSquadronsGameDeviceData& gd)
    {
       if (gd.vr_target_w.load() != 0)
          return;
       const uint64_t now = GetTickCount64();
-      if (!now_if_unknown && gd.vr_target_query_tick != 0 && now - gd.vr_target_query_tick < 5000)
+      if (gd.vr_target_query_tick != 0 && now - gd.vr_target_query_tick < 5000)
          return;
       gd.vr_target_query_tick = now;
       uint32_t w = 0, h = 0;
@@ -2260,58 +2551,6 @@ class StarWarsSquadrons final : public Game
          gd.vr_target_w = (std::min)(uint32_t(std::lround(w * gd.vr_target_factor)), kMaxTextureSize / 2);
          gd.vr_target_h = (std::min)(uint32_t(std::lround(h * gd.vr_target_factor)), kMaxTextureSize);
       }
-   }
-
-   // The game's side-by-side texture (both eyes, what it submits) is created at the target size when it renders below it:
-   // an 8 bit RGBA render target twice an eye's width (the eye's aspect ratio being the target's), smaller than the target
-   static inline thread_local bool tls_vr_sbs_pending = false;
-   static bool OnCreateResourceVR(reshade::api::device* device, reshade::api::resource_desc& desc, reshade::api::subresource_data* initial_data, reshade::api::resource_usage initial_state)
-   {
-      tls_vr_sbs_pending = false;
-      if (desc.type != reshade::api::resource_type::texture_2d || desc.texture.format != reshade::api::format::r8g8b8a8_typeless || desc.texture.depth_or_layers != 1 || desc.texture.levels != 1 ||
-          desc.texture.samples != 1 || (desc.usage & reshade::api::resource_usage::render_target) == 0 || desc.texture.width % 2 != 0 || desc.texture.height == 0)
-         return false;
-      const float ratio = float(desc.texture.width) / float(desc.texture.height);
-      if (ratio < 1.6f || ratio > 2.4f)
-         return false;
-      DeviceData* device_data = device->get_private_data<DeviceData>();
-      if (!device_data || !device_data->game || device_data->sr_type == SR::Type::None || g_vr_dlss_off)
-         return false;
-      auto& gd = *static_cast<StarWarsSquadronsGameDeviceData*>(device_data->game);
-      UpdateVRTarget(gd, true);
-      const uint32_t tw = gd.vr_target_w.load(), th = gd.vr_target_h.load();
-      if (tw == 0 || th == 0)
-         return false;
-      const uint32_t eye_w = desc.texture.width / 2, eye_h = desc.texture.height;
-      const float target_aspect = float(tw) / float(th);
-      if (std::fabs(float(eye_w) / float(eye_h) - target_aspect) > 0.01f * target_aspect || eye_h + 8 > th || eye_h * 4 < th)
-         return false;
-      {
-         const std::lock_guard lock(gd.vr_sbs_mutex);
-         gd.vr_sbs_game_size = {desc.texture.width, desc.texture.height};
-         gd.vr_sbs_size = {tw * 2, th};
-      }
-      desc.texture.width = tw * 2;
-      desc.texture.height = th;
-      tls_vr_sbs_pending = true;
-      return true;
-   }
-
-   static void OnInitResourceVR(reshade::api::device* device, const reshade::api::resource_desc& desc, const reshade::api::subresource_data* initial_data, reshade::api::resource_usage initial_state, reshade::api::resource resource)
-   {
-      if (!std::exchange(tls_vr_sbs_pending, false))
-         return;
-      DeviceData* device_data = device->get_private_data<DeviceData>();
-      if (!device_data || !device_data->game || resource.handle == 0)
-         return;
-      auto& gd = *static_cast<StarWarsSquadronsGameDeviceData*>(device_data->game);
-      char line[160];
-      {
-         const std::lock_guard lock(gd.vr_sbs_mutex);
-         gd.vr_sbs_textures.insert(resource.handle);
-         snprintf(line, sizeof(line), "side-by-side texture enlarged: %ux%u -> %ux%u", gd.vr_sbs_game_size.x, gd.vr_sbs_game_size.y, desc.texture.width, desc.texture.height);
-      }
-      VRDiagWrite(line);
    }
 
    static void LogDrawOrDispatch(ID3D11DeviceContext* context, reshade::api::shader_stage stages, const ShaderHashesList<OneShaderPerPipeline>& hashes)
@@ -2535,19 +2774,18 @@ class StarWarsSquadrons final : public Game
          gd.vr_camera_distance, gd.last_frame_stats.vr_eye_draws, gd.last_frame_stats.sr_failures);
       text += mode;
       {
-         uint2 sbs_game, sbs;
-         size_t sbs_count;
+         uint2 twin_game;
+         size_t twin_count;
          {
-            const std::lock_guard lock_sbs(gd.vr_sbs_mutex);
-            sbs_game = gd.vr_sbs_game_size;
-            sbs = gd.vr_sbs_size;
-            sbs_count = gd.vr_sbs_textures.size();
+            const std::lock_guard lock_twins(gd.vr_twins_mutex);
+            twin_game = gd.vr_twin_game_size;
+            twin_count = gd.vr_twins.size();
          }
          const auto& ls = gd.last_frame_stats;
-         char up[400];
-         snprintf(up, sizeof(up), "\r\n      VR target %ux%u (recommended %ux%u x %.2f), side-by-side enlarged %zu (%ux%u -> %ux%u); last frame: DLSS upscaled %u, post-TAA %u, tonemaps %u, UI %u (fallbacks %u, unknown PS %08X), compositions %u (with DLSS %u), incomplete %u",
-            gd.vr_target_w.load(), gd.vr_target_h.load(), gd.vr_recommended_w, gd.vr_recommended_h, gd.vr_target_factor, sbs_count, sbs_game.x, sbs_game.y, sbs.x, sbs.y, ls.upscaled_draws, ls.post_taa_draws, ls.vr_eyes_upscaled, ls.vr_ui_upscaled, ls.vr_ui_fallbacks,
-            gd.vr_unknown_eye_draw_ps, ls.vr_compositions, ls.vr_compositions_upscaled, ls.upscale_incomplete);
+         char up[512];
+         snprintf(up, sizeof(up), "\r\n      VR target %ux%u (recommended %ux%u x %.2f), submit hook %s (installs %u, submits %u, ours %u), side-by-side twins %zu (game %ux%u); last frame: DLSS upscaled %u, post-TAA %u, tonemaps %u, UI %u (fallbacks %u, unknown PS %08X), cinema %u, compositions %u (with our eye image %u), incomplete %u",
+            gd.vr_target_w.load(), gd.vr_target_h.load(), gd.vr_recommended_w, gd.vr_recommended_h, gd.vr_target_factor, VRSubmitHookInstalled() ? "on" : "off", gd.vr_hook_installs, g_vr_submits_seen.load(), g_vr_submits_replaced.load(),
+            twin_count, twin_game.x, twin_game.y, ls.upscaled_draws, ls.post_taa_draws, ls.vr_eyes_upscaled, ls.vr_ui_upscaled, ls.vr_ui_fallbacks, gd.vr_unknown_eye_draw_ps, ls.vr_cinema_upscaled, ls.vr_compositions, ls.vr_compositions_upscaled, ls.upscale_incomplete);
          text += up;
       }
       // Frame pacing: the window's Present (a mirror in VR) blocking means it waits for the monitor
@@ -2883,8 +3121,6 @@ public:
       reshade::register_event<reshade::addon_event::map_buffer_region>(OnMapBufferRegion);
       reshade::register_event<reshade::addon_event::unmap_buffer_region>(OnUnmapBufferRegion);
       reshade::register_event<reshade::addon_event::destroy_resource>(OnDestroyResource);
-      reshade::register_event<reshade::addon_event::create_resource>(OnCreateResourceVR);
-      reshade::register_event<reshade::addon_event::init_resource>(OnInitResourceVR);
       // VR diagnostics and the frame log (every present, including ReShade's VR swapchain, which Core ignores)
       reshade::register_event<reshade::addon_event::init_swapchain>(OnInitAnySwapchain);
       reshade::register_event<reshade::addon_event::destroy_swapchain>(OnDestroyAnySwapchain);
@@ -2905,6 +3141,7 @@ public:
       // Before Core deinitializes the SR implementations: the second eye's view shares their runtime
       if (device_data.game)
          DestroyVRView(GetGameDeviceData(device_data));
+      ClearVRSubmitReplacements(); // they reference this device's textures
       delete static_cast<StarWarsSquadronsGameDeviceData*>(device_data.game);
       device_data.game = nullptr;
    }
@@ -2940,17 +3177,19 @@ public:
             FlushPostCopy(native_device_context, gd);
       }
 
-      // VR upscaling: the side-by-side composition into an enlarged texture, and the current eye's chain after its TAA
+      // VR upscaling: the side-by-side composition (also into our twin texture), the current eye's chain after its TAA, or
+      // the presentations' cinema projection
       if ((stages & reshade::api::shader_stage::pixel) != 0 && native_device_context->GetType() == D3D11_DEVICE_CONTEXT_IMMEDIATE)
       {
-         bool any_sbs;
-         {
-            const std::lock_guard lock(gd.vr_sbs_mutex);
-            any_sbs = !gd.vr_sbs_textures.empty();
-         }
-         if (any_sbs && TryVRComposition(native_device, native_device_context, device_data, gd, original_draw_dispatch_func))
+         if (TryVRComposition(native_device, native_device_context, device_data, gd, original_draw_dispatch_func))
             return DrawOrDispatchOverrideType::Replaced;
-         if (gd.vr_up_eye >= 0)
+         if (gd.vr_up_eye < 0)
+         {
+            const uint32_t ps_hash = original_shader_hashes.pixel_shaders[0];
+            if ((ps_hash == kVRCinemaPixelShader || gd.vr_cinema_eyes > 0) && TryVRCinema(native_device, native_device_context, device_data, gd, ps_hash, original_draw_dispatch_func))
+               return DrawOrDispatchOverrideType::Replaced;
+         }
+         else
          {
             if (!gd.vr_up_tonemapped)
             {
@@ -3069,8 +3308,20 @@ public:
       gd.vr_up_tonemapped = false;
       gd.vr_up_dlss_srv = nullptr;
       gd.vr_eye_ready[0] = gd.vr_eye_ready[1] = false;
+      gd.vr_game_eye_frame[0] = gd.vr_game_eye_frame[1] = false;
+      gd.vr_cinema_eyes = 0;
+      // The desktop present comes after both submits: next frame's composition fills the twins again
+      ClearVRSubmitReplacements();
+      {
+         const std::lock_guard lock(gd.vr_twins_mutex);
+         for (auto& [handle, twin] : gd.vr_twins)
+            twin.eyes_drawn = 0;
+      }
       if (gd.vr_mode)
+      {
          UpdateVRTarget(gd);
+         UpdateVRSubmitHook(gd);
+      }
       {
          ComPtr<ID3D11DeviceContext> immediate_context;
          native_device->GetImmediateContext(immediate_context.put());
